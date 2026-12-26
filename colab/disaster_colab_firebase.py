@@ -6,6 +6,7 @@ drive.mount('/content/drive', force_remount=False)
 
 import base64
 import csv
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +27,10 @@ run_dir = base_output_dir / f"run_{run_timestamp}"
 run_dir.mkdir(parents=True, exist_ok=True)
 
 assert video_path.exists(), f"Video file not found: {video_path}"
+
+# Real-time drone simulation settings
+SIMULATE_REALTIME = True   # Pace video reading to wall-clock time as if recorded live
+INFER_INTERVAL_S = 1.0     # Edge inference cadence (1 frame per second)
 
 # --- 3. Firebase Config (Free Spark Plan — Realtime Database Only) ---
 FIREBASE_CRED_PATH = "/content/drive/MyDrive/firebase-key.json"
@@ -76,7 +81,76 @@ def push_frame_to_firebase(
     })
 
 
-# --- 4. Load Model & Stream Video Frame-by-Frame ---
+# --- 4. Live Drone Stream Simulator (No Pre-Extraction Buffer) ---
+class LiveDroneStream:
+    """Simulates a live drone camera feed: reads frames at real-time FPS without buffering ahead."""
+
+    def __init__(self, source_path: Path, simulate_realtime: bool = True):
+        self.cap = cv2.VideoCapture(str(source_path))
+        assert self.cap.isOpened(), f"Failed to open video: {source_path}"
+        self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 30.0
+        self.total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        self.duration_s = self.total_frames / self.fps if self.fps > 0 else 0.0
+        self.simulate_realtime = simulate_realtime
+
+        self._lock = threading.Lock()
+        self._latest_frame = None
+        self._latest_pos_sec = 0.0
+        self._latest_seq = 0
+        self._ended = False
+        self._ready = threading.Event()
+        self._stop = False
+        self._thread = threading.Thread(target=self._capture_loop, daemon=True)
+
+    def start(self):
+        self._thread.start()
+        self._ready.wait(timeout=5.0)
+        return self
+
+    def _capture_loop(self):
+        stream_start = time.perf_counter()
+        frame_idx = 0
+        while not self._stop:
+            ok, frame = self.cap.read()
+            if not ok:
+                with self._lock:
+                    self._ended = True
+                self._ready.set()
+                break
+
+            pos_ms = self.cap.get(cv2.CAP_PROP_POS_MSEC)
+            pos_sec = (pos_ms / 1000.0) if pos_ms > 0 else (frame_idx / self.fps)
+            frame_idx += 1
+
+            # Pace to wall-clock recording time so future frames aren't read ahead
+            if self.simulate_realtime:
+                target_wall = stream_start + pos_sec
+                now = time.perf_counter()
+                if target_wall > now:
+                    time.sleep(target_wall - now)
+
+            with self._lock:
+                # Overwrite with newest frame (drops stale frames if inference is busy)
+                self._latest_frame = frame
+                self._latest_pos_sec = pos_sec
+                self._latest_seq += 1
+            self._ready.set()
+
+        self.cap.release()
+
+    def grab_latest(self, last_seq: int):
+        """Return (frame, pos_sec, seq, ended) for the newest available live frame."""
+        with self._lock:
+            if self._latest_frame is None or self._latest_seq == last_seq:
+                return None, self._latest_pos_sec, last_seq, self._ended
+            return self._latest_frame.copy(), self._latest_pos_sec, self._latest_seq, self._ended
+
+    def stop(self):
+        self._stop = True
+        self._thread.join(timeout=2.0)
+
+
+# --- 5. Load Model & Run Live Edge Inference ---
 weights_path = hf_hub_download(repo_id="dronefreak/visdrone-yolo11n", filename="best.pt")
 model = YOLO(weights_path)
 
@@ -87,12 +161,8 @@ human_class_ids = [
 device = 0 if torch.cuda.is_available() else "cpu"
 print("Using device:", device, flush=True)
 
-cap = cv2.VideoCapture(str(video_path))
-assert cap.isOpened(), f"Failed to open video: {video_path}"
-fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-total_video_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-duration_s = total_video_frames / fps if fps > 0 else 0.0
-estimated_1fps = int(duration_s) + 1 if duration_s > 0 else 0
+stream = LiveDroneStream(video_path, simulate_realtime=SIMULATE_REALTIME).start()
+estimated_1fps = int(stream.duration_s / INFER_INTERVAL_S) + 1 if stream.duration_s > 0 else 0
 
 live_ref.set({
     "run_name": run_dir.name,
@@ -103,117 +173,133 @@ live_ref.set({
     "frames": {},
 })
 
-print(f"[stream] source={video_path.name} fps={fps:.2f} duration={duration_s:.1f}s (pushing @ 1fps to Firebase RTDB)", flush=True)
+print(
+    f"[live] source={video_path.name} fps={stream.fps:.2f} duration={stream.duration_s:.1f}s "
+    f"realtime={SIMULATE_REALTIME} interval={INFER_INTERVAL_S}s",
+    flush=True,
+)
 
 csv_rows = []
 latency_rows = []
 saved_idx = 0
 total_detections = 0
-next_target_sec = 0.0
+last_seq = -1
+wall_start = time.perf_counter()
+next_tick_wall = wall_start
 
-while True:
-    t_grab = time.perf_counter()
-    ok, frame = cap.read()
-    if not ok:
-        break
-    pos_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
-    pos_sec = (pos_ms / 1000.0) if pos_ms > 0 else (cap.get(cv2.CAP_PROP_POS_FRAMES) - 1) / fps
-    if pos_sec + 1e-6 < next_target_sec:
-        continue
+try:
+    while True:
+        now = time.perf_counter()
+        if now < next_tick_wall:
+            time.sleep(min(0.05, next_tick_wall - now))
+            continue
 
-    read_ms = (time.perf_counter() - t_grab) * 1000.0
-    t_frame_start = t_grab
-    saved_idx += 1
-    frame_key = f"{saved_idx:04d}"
-    out_name = f"frame_{frame_key}.jpg"
-    out_path = run_dir / out_name
-    next_target_sec += 1.0
+        frame, pos_sec, seq, ended = stream.grab_latest(last_seq)
+        if frame is None:
+            if ended:
+                break
+            time.sleep(0.02)
+            continue
 
-    t0 = time.perf_counter()
-    res = model.predict(
-        source=frame,
-        imgsz=1280,
-        conf=0.20,
-        iou=0.50,
-        classes=human_class_ids if human_class_ids else None,
-        device=device,
-        save=False,
-        verbose=False,
-    )[0]
-    infer_ms = (time.perf_counter() - t0) * 1000.0
+        last_seq = seq
+        t_frame_start = time.perf_counter()
+        saved_idx += 1
+        frame_key = f"{saved_idx:04d}"
+        out_name = f"frame_{frame_key}.jpg"
+        out_path = run_dir / out_name
 
-    t0 = time.perf_counter()
-    img = frame.copy()
-    boxes = res.boxes
-    n_det = 0 if boxes is None else len(boxes)
-    max_conf = 0.0
+        # Advance next tick; if inference ran slower than INFER_INTERVAL_S, catch up cleanly
+        while next_tick_wall <= t_frame_start:
+            next_tick_wall += INFER_INTERVAL_S
 
-    if n_det > 0:
-        xyxy = boxes.xyxy.cpu().numpy()
-        confs = boxes.conf.cpu().numpy()
-        max_conf = float(confs.max())
+        t0 = time.perf_counter()
+        res = model.predict(
+            source=frame,
+            imgsz=1280,
+            conf=0.20,
+            iou=0.50,
+            classes=human_class_ids if human_class_ids else None,
+            device=device,
+            save=False,
+            verbose=False,
+        )[0]
+        infer_ms = (time.perf_counter() - t0) * 1000.0
 
-        for (x1, y1, x2, y2), c in zip(xyxy, confs):
-            x1, y1, x2, y2 = map(int, (x1, y1, x2, y2))
-            cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 1)
+        t0 = time.perf_counter()
+        img = frame
+        boxes = res.boxes
+        n_det = 0 if boxes is None else len(boxes)
+        max_conf = 0.0
 
-            tag = "P"
-            font = cv2.FONT_HERSHEY_SIMPLEX
-            scale = 0.35
-            thick = 1
-            (tw, th), _ = cv2.getTextSize(tag, font, scale, thick)
-            ty = y1 - 2 if y1 - th - 4 >= 0 else min(img.shape[0] - 2, y1 + th + 2)
-            tx = max(0, min(x1, img.shape[1] - tw - 2))
+        if n_det > 0:
+            xyxy = boxes.xyxy.cpu().numpy()
+            confs = boxes.conf.cpu().numpy()
+            max_conf = float(confs.max())
 
-            cv2.putText(img, tag, (tx, ty), font, scale, (0, 0, 0), thick + 1, cv2.LINE_AA)
-            cv2.putText(img, tag, (tx, ty), font, scale, (0, 255, 0), thick, cv2.LINE_AA)
+            for (x1, y1, x2, y2), c in zip(xyxy, confs):
+                x1, y1, x2, y2 = map(int, (x1, y1, x2, y2))
+                cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 1)
 
-    cv2.imwrite(str(out_path), img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-    draw_write_ms = (time.perf_counter() - t0) * 1000.0
+                tag = "P"
+                font = cv2.FONT_HERSHEY_SIMPLEX
+                scale = 0.35
+                thick = 1
+                (tw, th), _ = cv2.getTextSize(tag, font, scale, thick)
+                ty = y1 - 2 if y1 - th - 4 >= 0 else min(img.shape[0] - 2, y1 + th + 2)
+                tx = max(0, min(x1, img.shape[1] - tw - 2))
 
-    t0 = time.perf_counter()
-    total_detections += n_det
-    push_frame_to_firebase(
-        img_bgr=img,
-        run_name=run_dir.name,
-        frame_key=frame_key,
-        frame_name=out_name,
-        n_det=n_det,
-        max_conf=max_conf,
-        processed=saved_idx,
-        total_detections=total_detections,
-    )
-    firebase_ms = (time.perf_counter() - t0) * 1000.0
+                cv2.putText(img, tag, (tx, ty), font, scale, (0, 0, 0), thick + 1, cv2.LINE_AA)
+                cv2.putText(img, tag, (tx, ty), font, scale, (0, 255, 0), thick, cv2.LINE_AA)
 
-    total_ms = (time.perf_counter() - t_frame_start) * 1000.0
+        cv2.imwrite(str(out_path), img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        draw_write_ms = (time.perf_counter() - t0) * 1000.0
 
-    csv_rows.append({
-        "frame": out_name,
-        "human_detections": n_det,
-        "max_conf": round(max_conf, 4),
-    })
-    latency_rows.append({
-        "frame": out_name,
-        "read_ms": round(read_ms, 2),
-        "infer_ms": round(infer_ms, 2),
-        "draw_write_ms": round(draw_write_ms, 2),
-        "firebase_ms": round(firebase_ms, 2),
-        "total_ms": round(total_ms, 2),
-        "detections": n_det,
-    })
+        t0 = time.perf_counter()
+        total_detections += n_det
+        push_frame_to_firebase(
+            img_bgr=img,
+            run_name=run_dir.name,
+            frame_key=frame_key,
+            frame_name=out_name,
+            n_det=n_det,
+            max_conf=max_conf,
+            processed=saved_idx,
+            total_detections=total_detections,
+        )
+        firebase_ms = (time.perf_counter() - t0) * 1000.0
 
-    print(
-        f"[latency] {out_name} (t={pos_sec:.1f}s) | "
-        f"read={read_ms:.1f}ms infer={infer_ms:.1f}ms draw={draw_write_ms:.1f}ms "
-        f"firebase={firebase_ms:.1f}ms total={total_ms:.1f}ms | det={n_det}",
-        flush=True,
-    )
+        total_ms = (time.perf_counter() - t_frame_start) * 1000.0
+        wall_elapsed = time.perf_counter() - wall_start
 
-cap.release()
+        csv_rows.append({
+            "frame": out_name,
+            "drone_sec": round(pos_sec, 2),
+            "human_detections": n_det,
+            "max_conf": round(max_conf, 4),
+        })
+        latency_rows.append({
+            "frame": out_name,
+            "drone_sec": round(pos_sec, 2),
+            "wall_sec": round(wall_elapsed, 2),
+            "infer_ms": round(infer_ms, 2),
+            "draw_write_ms": round(draw_write_ms, 2),
+            "firebase_ms": round(firebase_ms, 2),
+            "total_ms": round(total_ms, 2),
+            "detections": n_det,
+        })
+
+        print(
+            f"[live] {out_name} (drone={pos_sec:.1f}s wall={wall_elapsed:.1f}s) | "
+            f"infer={infer_ms:.1f}ms draw={draw_write_ms:.1f}ms "
+            f"firebase={firebase_ms:.1f}ms total={total_ms:.1f}ms | det={n_det}",
+            flush=True,
+        )
+finally:
+    stream.stop()
 
 csv_path = run_dir / "detections_summary.csv"
 with open(csv_path, "w", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=["frame", "human_detections", "max_conf"])
+    writer = csv.DictWriter(f, fieldnames=["frame", "drone_sec", "human_detections", "max_conf"])
     writer.writeheader()
     writer.writerows(csv_rows)
 
@@ -221,7 +307,7 @@ latency_csv_path = run_dir / "latency_log.csv"
 with open(latency_csv_path, "w", newline="") as f:
     writer = csv.DictWriter(
         f,
-        fieldnames=["frame", "read_ms", "infer_ms", "draw_write_ms", "firebase_ms", "total_ms", "detections"],
+        fieldnames=["frame", "drone_sec", "wall_sec", "infer_ms", "draw_write_ms", "firebase_ms", "total_ms", "detections"],
     )
     writer.writeheader()
     writer.writerows(latency_rows)
@@ -231,4 +317,4 @@ live_ref.update({
     "status": "completed",
 })
 
-print(f"Finished! Pushed {len(csv_rows)} frames to Firebase RTDB + saved CSVs to {run_dir}", flush=True)
+print(f"Finished! Streamed {len(csv_rows)} live frames to Firebase RTDB + saved CSVs to {run_dir}", flush=True)
