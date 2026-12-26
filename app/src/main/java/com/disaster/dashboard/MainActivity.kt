@@ -40,6 +40,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -153,16 +154,23 @@ fun DashboardScreen() {
     }
 
     val visibleFrames = liveState.frames
+    val latestFrameCount by rememberUpdatedState(visibleFrames.size)
 
-    LaunchedEffect(visibleFrames.size, autoFollowLive) {
-        if (visibleFrames.isNotEmpty()) {
-            if (autoFollowLive) {
-                selectedIndex = visibleFrames.lastIndex
-            } else if (selectedIndex > visibleFrames.lastIndex) {
-                selectedIndex = visibleFrames.lastIndex
-            }
-        } else {
+    LaunchedEffect(visibleFrames.size) {
+        if (visibleFrames.isEmpty()) {
             selectedIndex = 0
+        } else if (selectedIndex > visibleFrames.lastIndex) {
+            selectedIndex = visibleFrames.lastIndex
+        }
+    }
+
+    LaunchedEffect(autoFollowLive) {
+        if (!autoFollowLive) return@LaunchedEffect
+        while (true) {
+            delay(3000)
+            if (latestFrameCount > 0 && selectedIndex < latestFrameCount - 1) {
+                selectedIndex += 1
+            }
         }
     }
 
@@ -314,9 +322,6 @@ fun DashboardScreen() {
                 Button(
                     onClick = {
                         autoFollowLive = !autoFollowLive
-                        if (autoFollowLive && visibleFrames.isNotEmpty()) {
-                            selectedIndex = visibleFrames.lastIndex
-                        }
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (autoFollowLive) AccentGreen else BgBadge
