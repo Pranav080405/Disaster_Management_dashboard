@@ -1,0 +1,244 @@
+# --- 1. Mount Drive & Install Dependencies ---
+from google.colab import drive
+drive.mount('/content/drive', force_remount=False)
+
+!pip install -q ultralytics huggingface_hub firebase-admin
+
+import csv
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote
+
+import cv2
+import firebase_admin
+import torch
+from firebase_admin import credentials, db, storage
+from huggingface_hub import hf_hub_download
+from ultralytics import YOLO
+
+# --- 2. Config & Paths ---
+input_dir = Path("/content/drive/MyDrive/kerala_flood_dataset")
+video_path = input_dir / "kerala.mp4"
+base_output_dir = Path("/content/drive/MyDrive/kerala_datatset_output_folder")
+run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+run_dir = base_output_dir / f"run_{run_timestamp}"
+run_dir.mkdir(parents=True, exist_ok=True)
+
+assert video_path.exists(), f"Video file not found: {video_path}"
+
+# --- 3. Firebase Config (Fill these 3 values from Firebase Console) ---
+FIREBASE_CRED_PATH = "/content/drive/MyDrive/firebase-key.json"
+FIREBASE_DB_URL = "https://YOUR-PROJECT-ID-default-rtdb.firebaseio.com"
+FIREBASE_BUCKET = "YOUR-PROJECT-ID.firebasestorage.app"  # or YOUR-PROJECT-ID.appspot.com
+
+assert Path(FIREBASE_CRED_PATH).exists(), f"Firebase key not found: {FIREBASE_CRED_PATH}"
+
+if not firebase_admin._apps:
+    cred = credentials.Certificate(FIREBASE_CRED_PATH)
+    firebase_admin.initialize_app(cred, {
+        "databaseURL": FIREBASE_DB_URL.rstrip("/"),
+        "storageBucket": FIREBASE_BUCKET,
+    })
+
+bucket = storage.bucket()
+live_ref = db.reference("disaster_live")
+
+
+def push_frame_to_firebase(
+    local_path: Path,
+    run_name: str,
+    frame_key: str,
+    frame_name: str,
+    n_det: int,
+    max_conf: float,
+    processed: int,
+    total_detections: int,
+) -> str:
+    """Upload annotated JPEG to Firebase Storage and push metadata to Realtime Database."""
+    blob_path = f"runs/{run_name}/{frame_name}"
+    token = str(uuid.uuid4())
+    blob = bucket.blob(blob_path)
+    blob.metadata = {"firebaseStorageDownloadTokens": token}
+    blob.upload_from_filename(str(local_path), content_type="image/jpeg")
+
+    encoded_path = quote(blob_path, safe="")
+    image_url = f"https://firebasestorage.googleapis.com/v0/b/{bucket.name}/o/{encoded_path}?alt=media&token={token}"
+
+    live_ref.child("frames").child(frame_key).set({
+        "frame": frame_name,
+        "detections": n_det,
+        "max_conf": round(max_conf, 4),
+        "image_url": image_url,
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+    })
+    live_ref.update({
+        "run_name": run_name,
+        "status": "running_inference",
+        "processed": processed,
+        "total_detections": total_detections,
+        "latest_frame": frame_name,
+        "latest_detections": n_det,
+        "latest_max_conf": round(max_conf, 4),
+        "image_url": image_url,
+    })
+    return image_url
+
+
+# --- 4. Load Model & Stream Video Frame-by-Frame ---
+weights_path = hf_hub_download(repo_id="dronefreak/visdrone-yolo11n", filename="best.pt")
+model = YOLO(weights_path)
+
+human_class_ids = [
+    int(idx) for idx, name in model.names.items()
+    if str(name).strip().lower() in {"pedestrian", "people", "person"}
+]
+device = 0 if torch.cuda.is_available() else "cpu"
+print("Using device:", device, flush=True)
+
+cap = cv2.VideoCapture(str(video_path))
+assert cap.isOpened(), f"Failed to open video: {video_path}"
+fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+total_video_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+duration_s = total_video_frames / fps if fps > 0 else 0.0
+estimated_1fps = int(duration_s) + 1 if duration_s > 0 else 0
+
+live_ref.set({
+    "run_name": run_dir.name,
+    "status": "running_inference",
+    "total_input": estimated_1fps,
+    "processed": 0,
+    "total_detections": 0,
+    "frames": {},
+})
+
+print(f"[stream] source={video_path.name} fps={fps:.2f} duration={duration_s:.1f}s (pushing @ 1fps to Firebase)", flush=True)
+
+csv_rows = []
+latency_rows = []
+saved_idx = 0
+total_detections = 0
+next_target_sec = 0.0
+
+while True:
+    t_grab = time.perf_counter()
+    ok, frame = cap.read()
+    if not ok:
+        break
+    pos_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
+    pos_sec = (pos_ms / 1000.0) if pos_ms > 0 else (cap.get(cv2.CAP_PROP_POS_FRAMES) - 1) / fps
+    if pos_sec + 1e-6 < next_target_sec:
+        continue
+
+    read_ms = (time.perf_counter() - t_grab) * 1000.0
+    t_frame_start = t_grab
+    saved_idx += 1
+    frame_key = f"{saved_idx:04d}"
+    out_name = f"frame_{frame_key}.jpg"
+    out_path = run_dir / out_name
+    next_target_sec += 1.0
+
+    t0 = time.perf_counter()
+    res = model.predict(
+        source=frame,
+        imgsz=1280,
+        conf=0.20,
+        iou=0.50,
+        classes=human_class_ids if human_class_ids else None,
+        device=device,
+        save=False,
+        verbose=False,
+    )[0]
+    infer_ms = (time.perf_counter() - t0) * 1000.0
+
+    t0 = time.perf_counter()
+    img = frame.copy()
+    boxes = res.boxes
+    n_det = 0 if boxes is None else len(boxes)
+    max_conf = 0.0
+
+    if n_det > 0:
+        xyxy = boxes.xyxy.cpu().numpy()
+        confs = boxes.conf.cpu().numpy()
+        max_conf = float(confs.max())
+
+        for (x1, y1, x2, y2), c in zip(xyxy, confs):
+            x1, y1, x2, y2 = map(int, (x1, y1, x2, y2))
+            cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 1)
+
+            tag = "P"
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            scale = 0.35
+            thick = 1
+            (tw, th), _ = cv2.getTextSize(tag, font, scale, thick)
+            ty = y1 - 2 if y1 - th - 4 >= 0 else min(img.shape[0] - 2, y1 + th + 2)
+            tx = max(0, min(x1, img.shape[1] - tw - 2))
+
+            cv2.putText(img, tag, (tx, ty), font, scale, (0, 0, 0), thick + 1, cv2.LINE_AA)
+            cv2.putText(img, tag, (tx, ty), font, scale, (0, 255, 0), thick, cv2.LINE_AA)
+
+    cv2.imwrite(str(out_path), img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    draw_write_ms = (time.perf_counter() - t0) * 1000.0
+
+    t0 = time.perf_counter()
+    total_detections += n_det
+    push_frame_to_firebase(
+        local_path=out_path,
+        run_name=run_dir.name,
+        frame_key=frame_key,
+        frame_name=out_name,
+        n_det=n_det,
+        max_conf=max_conf,
+        processed=saved_idx,
+        total_detections=total_detections,
+    )
+    firebase_ms = (time.perf_counter() - t0) * 1000.0
+
+    total_ms = (time.perf_counter() - t_frame_start) * 1000.0
+
+    csv_rows.append({
+        "frame": out_name,
+        "human_detections": n_det,
+        "max_conf": round(max_conf, 4),
+    })
+    latency_rows.append({
+        "frame": out_name,
+        "read_ms": round(read_ms, 2),
+        "infer_ms": round(infer_ms, 2),
+        "draw_write_ms": round(draw_write_ms, 2),
+        "firebase_ms": round(firebase_ms, 2),
+        "total_ms": round(total_ms, 2),
+        "detections": n_det,
+    })
+
+    print(
+        f"[latency] {out_name} (t={pos_sec:.1f}s) | "
+        f"read={read_ms:.1f}ms infer={infer_ms:.1f}ms draw={draw_write_ms:.1f}ms "
+        f"firebase={firebase_ms:.1f}ms total={total_ms:.1f}ms | det={n_det}",
+        flush=True,
+    )
+
+cap.release()
+
+csv_path = run_dir / "detections_summary.csv"
+with open(csv_path, "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=["frame", "human_detections", "max_conf"])
+    writer.writeheader()
+    writer.writerows(csv_rows)
+
+latency_csv_path = run_dir / "latency_log.csv"
+with open(latency_csv_path, "w", newline="") as f:
+    writer = csv.DictWriter(
+        f,
+        fieldnames=["frame", "read_ms", "infer_ms", "draw_write_ms", "firebase_ms", "total_ms", "detections"],
+    )
+    writer.writeheader()
+    writer.writerows(latency_rows)
+
+live_ref.update({
+    "total_input": len(csv_rows),
+    "status": "completed",
+})
+
+print(f"Finished! Pushed {len(csv_rows)} frames to Firebase + saved CSVs to {run_dir}", flush=True)

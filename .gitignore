@@ -1,0 +1,10 @@
+.gradle/
+.idea/
+local.properties
+*.iml
+app/build/
+build/
+.DS_Store
+firebase-key.json
+*.jks
+*.keystore
