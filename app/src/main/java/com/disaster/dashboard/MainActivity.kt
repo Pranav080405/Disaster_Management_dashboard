@@ -25,8 +25,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -130,7 +128,6 @@ fun DashboardScreen() {
 
     var liveState by remember { mutableStateOf(LiveState()) }
     var autoFollowLive by remember { mutableStateOf(true) }
-    var onlyDetections by remember { mutableStateOf(false) }
     var selectedIndex by remember { mutableIntStateOf(0) }
 
     val httpClient = remember {
@@ -155,9 +152,7 @@ fun DashboardScreen() {
         }
     }
 
-    val visibleFrames = remember(liveState.frames, onlyDetections) {
-        if (onlyDetections) liveState.frames.filter { it.detections > 0 } else liveState.frames
-    }
+    val visibleFrames = liveState.frames
 
     LaunchedEffect(visibleFrames.size, autoFollowLive) {
         if (visibleFrames.isNotEmpty()) {
@@ -316,38 +311,23 @@ fun DashboardScreen() {
                     }
                 }
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    FilterChip(
-                        selected = onlyDetections,
-                        onClick = { onlyDetections = !onlyDetections },
-                        label = { Text("Detections only", fontSize = 12.sp) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Color(0xFF1F3A2E),
-                            selectedLabelColor = TextPrimary
-                        )
+                Button(
+                    onClick = {
+                        autoFollowLive = !autoFollowLive
+                        if (autoFollowLive && visibleFrames.isNotEmpty()) {
+                            selectedIndex = visibleFrames.lastIndex
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (autoFollowLive) AccentGreen else BgBadge
                     )
-
-                    Button(
-                        onClick = {
-                            autoFollowLive = !autoFollowLive
-                            if (autoFollowLive && visibleFrames.isNotEmpty()) {
-                                selectedIndex = visibleFrames.lastIndex
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (autoFollowLive) AccentGreen else BgBadge
-                        )
-                    ) {
-                        Text(
-                            text = if (autoFollowLive) "LIVE" else "PAUSED",
-                            fontSize = 12.sp,
-                            color = TextPrimary,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                ) {
+                    Text(
+                        text = if (autoFollowLive) "LIVE" else "PAUSED",
+                        fontSize = 12.sp,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }
