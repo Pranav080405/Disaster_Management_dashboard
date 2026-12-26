@@ -29,8 +29,9 @@ run_dir.mkdir(parents=True, exist_ok=True)
 assert video_path.exists(), f"Video file not found: {video_path}"
 
 # Real-time drone simulation settings
-SIMULATE_REALTIME = True   # Pace video reading to wall-clock time as if recorded live
-INFER_INTERVAL_S = 1.0     # Edge inference cadence (1 frame per second)
+SIMULATE_REALTIME = True     # Pace video reading to wall-clock time as if recorded live
+INFER_INTERVAL_S = 1.0       # Sample & run YOLO inference at 1 FPS
+TRANSMIT_INTERVAL_S = 3.0    # Transmit inferenced frame to Firebase every 3 seconds
 
 # --- 3. Firebase Config (Free Spark Plan — Realtime Database Only) ---
 FIREBASE_CRED_PATH = "/content/drive/MyDrive/firebase-key.json"
@@ -175,17 +176,19 @@ live_ref.set({
 
 print(
     f"[live] source={video_path.name} fps={stream.fps:.2f} duration={stream.duration_s:.1f}s "
-    f"realtime={SIMULATE_REALTIME} interval={INFER_INTERVAL_S}s",
+    f"realtime={SIMULATE_REALTIME} infer_every={INFER_INTERVAL_S}s transmit_every={TRANSMIT_INTERVAL_S}s",
     flush=True,
 )
 
 csv_rows = []
 latency_rows = []
 saved_idx = 0
+transmitted_idx = 0
 total_detections = 0
 last_seq = -1
 wall_start = time.perf_counter()
 next_tick_wall = wall_start
+last_transmit_wall = None
 
 try:
     while True:
@@ -254,19 +257,25 @@ try:
         cv2.imwrite(str(out_path), img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         draw_write_ms = (time.perf_counter() - t0) * 1000.0
 
-        t0 = time.perf_counter()
         total_detections += n_det
-        push_frame_to_firebase(
-            img_bgr=img,
-            run_name=run_dir.name,
-            frame_key=frame_key,
-            frame_name=out_name,
-            n_det=n_det,
-            max_conf=max_conf,
-            processed=saved_idx,
-            total_detections=total_detections,
-        )
-        firebase_ms = (time.perf_counter() - t0) * 1000.0
+        now_tx = time.perf_counter()
+        should_transmit = (last_transmit_wall is None) or ((now_tx - last_transmit_wall) >= TRANSMIT_INTERVAL_S)
+        firebase_ms = 0.0
+        if should_transmit:
+            t0 = time.perf_counter()
+            transmitted_idx += 1
+            push_frame_to_firebase(
+                img_bgr=img,
+                run_name=run_dir.name,
+                frame_key=f"{transmitted_idx:04d}",
+                frame_name=out_name,
+                n_det=n_det,
+                max_conf=max_conf,
+                processed=saved_idx,
+                total_detections=total_detections,
+            )
+            firebase_ms = (time.perf_counter() - t0) * 1000.0
+            last_transmit_wall = now_tx
 
         total_ms = (time.perf_counter() - t_frame_start) * 1000.0
         wall_elapsed = time.perf_counter() - wall_start
@@ -276,6 +285,7 @@ try:
             "drone_sec": round(pos_sec, 2),
             "human_detections": n_det,
             "max_conf": round(max_conf, 4),
+            "transmitted": should_transmit,
         })
         latency_rows.append({
             "frame": out_name,
@@ -286,12 +296,13 @@ try:
             "firebase_ms": round(firebase_ms, 2),
             "total_ms": round(total_ms, 2),
             "detections": n_det,
+            "transmitted": should_transmit,
         })
 
         print(
             f"[live] {out_name} (drone={pos_sec:.1f}s wall={wall_elapsed:.1f}s) | "
             f"infer={infer_ms:.1f}ms draw={draw_write_ms:.1f}ms "
-            f"firebase={firebase_ms:.1f}ms total={total_ms:.1f}ms | det={n_det}",
+            f"firebase={firebase_ms:.1f}ms total={total_ms:.1f}ms | det={n_det} tx={should_transmit}",
             flush=True,
         )
 finally:
@@ -299,7 +310,7 @@ finally:
 
 csv_path = run_dir / "detections_summary.csv"
 with open(csv_path, "w", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=["frame", "drone_sec", "human_detections", "max_conf"])
+    writer = csv.DictWriter(f, fieldnames=["frame", "drone_sec", "human_detections", "max_conf", "transmitted"])
     writer.writeheader()
     writer.writerows(csv_rows)
 
@@ -307,7 +318,7 @@ latency_csv_path = run_dir / "latency_log.csv"
 with open(latency_csv_path, "w", newline="") as f:
     writer = csv.DictWriter(
         f,
-        fieldnames=["frame", "drone_sec", "wall_sec", "infer_ms", "draw_write_ms", "firebase_ms", "total_ms", "detections"],
+        fieldnames=["frame", "drone_sec", "wall_sec", "infer_ms", "draw_write_ms", "firebase_ms", "total_ms", "detections", "transmitted"],
     )
     writer.writeheader()
     writer.writerows(latency_rows)
