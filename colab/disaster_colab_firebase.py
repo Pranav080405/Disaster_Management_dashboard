@@ -48,37 +48,40 @@ if not firebase_admin._apps:
 live_ref = db.reference("disaster_live")
 
 
-def push_frame_to_firebase(
-    img_bgr,
+def push_frames_batch_to_firebase(
+    pending_frames: list[dict],
     run_name: str,
-    frame_key: str,
-    frame_name: str,
-    n_det: int,
-    max_conf: float,
     processed: int,
     total_detections: int,
 ):
-    """Encode annotated frame as Base64 JPEG and push directly to Firebase Realtime Database."""
-    ok, buf = cv2.imencode(".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-    if not ok:
-        raise RuntimeError(f"Failed to JPEG-encode {frame_name}")
-    image_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+    """Encode a batch of annotated frames as Base64 JPEGs and push to Firebase RTDB."""
+    if not pending_frames:
+        return
 
-    live_ref.child("frames").child(frame_key).set({
-        "frame": frame_name,
-        "detections": n_det,
-        "max_conf": round(max_conf, 4),
-        "image_b64": image_b64,
-        "timestamp": datetime.now().isoformat(timespec="seconds"),
-    })
+    frames_patch = {}
+    for item in pending_frames:
+        ok, buf = cv2.imencode(".jpg", item["img_bgr"], [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        if not ok:
+            raise RuntimeError(f"Failed to JPEG-encode {item['frame_name']}")
+        image_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+        frames_patch[item["frame_key"]] = {
+            "frame": item["frame_name"],
+            "detections": item["n_det"],
+            "max_conf": round(item["max_conf"], 4),
+            "image_b64": image_b64,
+            "timestamp": item["timestamp"],
+        }
+
+    last_item = pending_frames[-1]
+    live_ref.child("frames").update(frames_patch)
     live_ref.update({
         "run_name": run_name,
         "status": "running_inference",
         "processed": processed,
         "total_detections": total_detections,
-        "latest_frame": frame_name,
-        "latest_detections": n_det,
-        "latest_max_conf": round(max_conf, 4),
+        "latest_frame": last_item["frame_name"],
+        "latest_detections": last_item["n_det"],
+        "latest_max_conf": round(last_item["max_conf"], 4),
     })
 
 
@@ -182,13 +185,13 @@ print(
 
 csv_rows = []
 latency_rows = []
+pending_tx = []
 saved_idx = 0
-transmitted_idx = 0
 total_detections = 0
 last_seq = -1
 wall_start = time.perf_counter()
 next_tick_wall = wall_start
-last_transmit_wall = None
+last_transmit_wall = wall_start
 
 try:
     while True:
@@ -258,22 +261,29 @@ try:
         draw_write_ms = (time.perf_counter() - t0) * 1000.0
 
         total_detections += n_det
+        pending_tx.append({
+            "img_bgr": img.copy(),
+            "frame_key": frame_key,
+            "frame_name": out_name,
+            "n_det": n_det,
+            "max_conf": max_conf,
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+        })
+
         now_tx = time.perf_counter()
-        should_transmit = (last_transmit_wall is None) or ((now_tx - last_transmit_wall) >= TRANSMIT_INTERVAL_S)
+        should_transmit = (now_tx - last_transmit_wall) >= TRANSMIT_INTERVAL_S
         firebase_ms = 0.0
+        tx_count = 0
         if should_transmit:
             t0 = time.perf_counter()
-            transmitted_idx += 1
-            push_frame_to_firebase(
-                img_bgr=img,
+            tx_count = len(pending_tx)
+            push_frames_batch_to_firebase(
+                pending_frames=pending_tx,
                 run_name=run_dir.name,
-                frame_key=f"{transmitted_idx:04d}",
-                frame_name=out_name,
-                n_det=n_det,
-                max_conf=max_conf,
                 processed=saved_idx,
                 total_detections=total_detections,
             )
+            pending_tx.clear()
             firebase_ms = (time.perf_counter() - t0) * 1000.0
             last_transmit_wall = now_tx
 
@@ -285,7 +295,7 @@ try:
             "drone_sec": round(pos_sec, 2),
             "human_detections": n_det,
             "max_conf": round(max_conf, 4),
-            "transmitted": should_transmit,
+            "transmitted_batch": tx_count,
         })
         latency_rows.append({
             "frame": out_name,
@@ -296,21 +306,34 @@ try:
             "firebase_ms": round(firebase_ms, 2),
             "total_ms": round(total_ms, 2),
             "detections": n_det,
-            "transmitted": should_transmit,
+            "transmitted_batch": tx_count,
         })
 
         print(
             f"[live] {out_name} (drone={pos_sec:.1f}s wall={wall_elapsed:.1f}s) | "
             f"infer={infer_ms:.1f}ms draw={draw_write_ms:.1f}ms "
-            f"firebase={firebase_ms:.1f}ms total={total_ms:.1f}ms | det={n_det} tx={should_transmit}",
+            f"firebase={firebase_ms:.1f}ms total={total_ms:.1f}ms | det={n_det} tx_batch={tx_count}",
             flush=True,
         )
+
+    # Flush any remaining inferenced frames when the video ends
+    if pending_tx:
+        t0 = time.perf_counter()
+        tx_count = len(pending_tx)
+        push_frames_batch_to_firebase(
+            pending_frames=pending_tx,
+            run_name=run_dir.name,
+            processed=saved_idx,
+            total_detections=total_detections,
+        )
+        pending_tx.clear()
+        print(f"[live] flushed final {tx_count} frame(s) to Firebase in {(time.perf_counter() - t0) * 1000.0:.1f}ms", flush=True)
 finally:
     stream.stop()
 
 csv_path = run_dir / "detections_summary.csv"
 with open(csv_path, "w", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=["frame", "drone_sec", "human_detections", "max_conf", "transmitted"])
+    writer = csv.DictWriter(f, fieldnames=["frame", "drone_sec", "human_detections", "max_conf", "transmitted_batch"])
     writer.writeheader()
     writer.writerows(csv_rows)
 
@@ -318,7 +341,7 @@ latency_csv_path = run_dir / "latency_log.csv"
 with open(latency_csv_path, "w", newline="") as f:
     writer = csv.DictWriter(
         f,
-        fieldnames=["frame", "drone_sec", "wall_sec", "infer_ms", "draw_write_ms", "firebase_ms", "total_ms", "detections", "transmitted"],
+        fieldnames=["frame", "drone_sec", "wall_sec", "infer_ms", "draw_write_ms", "firebase_ms", "total_ms", "detections", "transmitted_batch"],
     )
     writer.writeheader()
     writer.writerows(latency_rows)
