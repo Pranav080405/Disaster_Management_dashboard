@@ -4,17 +4,16 @@ drive.mount('/content/drive', force_remount=False)
 
 !pip install -q ultralytics huggingface_hub firebase-admin
 
+import base64
 import csv
 import time
-import uuid
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote
 
 import cv2
 import firebase_admin
 import torch
-from firebase_admin import credentials, db, storage
+from firebase_admin import credentials, db
 from huggingface_hub import hf_hub_download
 from ultralytics import YOLO
 
@@ -28,10 +27,9 @@ run_dir.mkdir(parents=True, exist_ok=True)
 
 assert video_path.exists(), f"Video file not found: {video_path}"
 
-# --- 3. Firebase Config (Fill these 3 values from Firebase Console) ---
+# --- 3. Firebase Config (Free Spark Plan — Realtime Database Only) ---
 FIREBASE_CRED_PATH = "/content/drive/MyDrive/firebase-key.json"
 FIREBASE_DB_URL = "https://YOUR-PROJECT-ID-default-rtdb.firebaseio.com"
-FIREBASE_BUCKET = "YOUR-PROJECT-ID.firebasestorage.app"  # or YOUR-PROJECT-ID.appspot.com
 
 assert Path(FIREBASE_CRED_PATH).exists(), f"Firebase key not found: {FIREBASE_CRED_PATH}"
 
@@ -39,15 +37,13 @@ if not firebase_admin._apps:
     cred = credentials.Certificate(FIREBASE_CRED_PATH)
     firebase_admin.initialize_app(cred, {
         "databaseURL": FIREBASE_DB_URL.rstrip("/"),
-        "storageBucket": FIREBASE_BUCKET,
     })
 
-bucket = storage.bucket()
 live_ref = db.reference("disaster_live")
 
 
 def push_frame_to_firebase(
-    local_path: Path,
+    img_bgr,
     run_name: str,
     frame_key: str,
     frame_name: str,
@@ -55,22 +51,18 @@ def push_frame_to_firebase(
     max_conf: float,
     processed: int,
     total_detections: int,
-) -> str:
-    """Upload annotated JPEG to Firebase Storage and push metadata to Realtime Database."""
-    blob_path = f"runs/{run_name}/{frame_name}"
-    token = str(uuid.uuid4())
-    blob = bucket.blob(blob_path)
-    blob.metadata = {"firebaseStorageDownloadTokens": token}
-    blob.upload_from_filename(str(local_path), content_type="image/jpeg")
-
-    encoded_path = quote(blob_path, safe="")
-    image_url = f"https://firebasestorage.googleapis.com/v0/b/{bucket.name}/o/{encoded_path}?alt=media&token={token}"
+):
+    """Encode annotated frame as Base64 JPEG and push directly to Firebase Realtime Database."""
+    ok, buf = cv2.imencode(".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+    if not ok:
+        raise RuntimeError(f"Failed to JPEG-encode {frame_name}")
+    image_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
 
     live_ref.child("frames").child(frame_key).set({
         "frame": frame_name,
         "detections": n_det,
         "max_conf": round(max_conf, 4),
-        "image_url": image_url,
+        "image_b64": image_b64,
         "timestamp": datetime.now().isoformat(timespec="seconds"),
     })
     live_ref.update({
@@ -81,9 +73,7 @@ def push_frame_to_firebase(
         "latest_frame": frame_name,
         "latest_detections": n_det,
         "latest_max_conf": round(max_conf, 4),
-        "image_url": image_url,
     })
-    return image_url
 
 
 # --- 4. Load Model & Stream Video Frame-by-Frame ---
@@ -113,7 +103,7 @@ live_ref.set({
     "frames": {},
 })
 
-print(f"[stream] source={video_path.name} fps={fps:.2f} duration={duration_s:.1f}s (pushing @ 1fps to Firebase)", flush=True)
+print(f"[stream] source={video_path.name} fps={fps:.2f} duration={duration_s:.1f}s (pushing @ 1fps to Firebase RTDB)", flush=True)
 
 csv_rows = []
 latency_rows = []
@@ -184,7 +174,7 @@ while True:
     t0 = time.perf_counter()
     total_detections += n_det
     push_frame_to_firebase(
-        local_path=out_path,
+        img_bgr=img,
         run_name=run_dir.name,
         frame_key=frame_key,
         frame_name=out_name,
@@ -241,4 +231,4 @@ live_ref.update({
     "status": "completed",
 })
 
-print(f"Finished! Pushed {len(csv_rows)} frames to Firebase + saved CSVs to {run_dir}", flush=True)
+print(f"Finished! Pushed {len(csv_rows)} frames to Firebase RTDB + saved CSVs to {run_dir}", flush=True)

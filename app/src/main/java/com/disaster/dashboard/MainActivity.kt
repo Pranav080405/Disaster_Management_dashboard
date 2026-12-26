@@ -2,6 +2,7 @@ package com.disaster.dashboard
 
 import android.content.Context
 import android.os.Bundle
+import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -80,6 +81,7 @@ data class FrameEntry(
     val detections: Int,
     val maxConf: Double,
     val imageUrl: String,
+    val imageB64: String,
     val timestamp: String
 )
 
@@ -242,9 +244,10 @@ fun DashboardScreen() {
                 .border(1.dp, BorderColor, RoundedCornerShape(10.dp)),
             contentAlignment = Alignment.Center
         ) {
-            if (currentFrame != null && currentFrame.imageUrl.isNotEmpty()) {
+            if (currentFrame != null && (currentFrame.imageB64.isNotEmpty() || currentFrame.imageUrl.isNotEmpty())) {
                 ZoomableFrameImage(
                     imageUrl = currentFrame.imageUrl,
+                    imageB64 = currentFrame.imageB64,
                     contentDescription = currentFrame.frame
                 )
             } else {
@@ -365,22 +368,31 @@ fun DashboardScreen() {
 }
 
 @Composable
-fun ZoomableFrameImage(imageUrl: String, contentDescription: String) {
-    var scale by remember(imageUrl) { mutableFloatStateOf(1f) }
-    var offsetX by remember(imageUrl) { mutableFloatStateOf(0f) }
-    var offsetY by remember(imageUrl) { mutableFloatStateOf(0f) }
+fun ZoomableFrameImage(imageUrl: String, imageB64: String, contentDescription: String) {
+    val frameKey = if (imageB64.isNotEmpty()) imageB64.hashCode() else imageUrl
+    var scale by remember(frameKey) { mutableFloatStateOf(1f) }
+    var offsetX by remember(frameKey) { mutableFloatStateOf(0f) }
+    var offsetY by remember(frameKey) { mutableFloatStateOf(0f) }
+
+    val imageData: Any = remember(frameKey) {
+        if (imageB64.isNotEmpty()) {
+            Base64.decode(imageB64, Base64.DEFAULT)
+        } else {
+            imageUrl
+        }
+    }
 
     val context = LocalContext.current
     AsyncImage(
         model = ImageRequest.Builder(context)
-            .data(imageUrl)
+            .data(imageData)
             .crossfade(false)
             .build(),
         contentDescription = contentDescription,
         contentScale = ContentScale.Fit,
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(imageUrl) {
+            .pointerInput(frameKey) {
                 detectTapGestures(
                     onDoubleTap = {
                         scale = 1f
@@ -389,7 +401,7 @@ fun ZoomableFrameImage(imageUrl: String, contentDescription: String) {
                     }
                 )
             }
-            .pointerInput(imageUrl) {
+            .pointerInput(frameKey) {
                 detectTransformGestures { _, pan, zoom, _ ->
                     val nextScale = (scale * zoom).coerceIn(1f, 5f)
                     scale = nextScale
@@ -518,13 +530,15 @@ private fun fetchLiveState(client: OkHttpClient, baseUrl: String): LiveState {
                             detections = item.optInt("detections", 0),
                             maxConf = item.optDouble("max_conf", 0.0),
                             imageUrl = item.optString("image_url", ""),
+                            imageB64 = item.optString("image_b64", ""),
                             timestamp = item.optString("timestamp", "")
                         )
                     )
                 }
             } else {
                 val singleUrl = root.optString("image_url", "")
-                if (singleUrl.isNotEmpty()) {
+                val singleB64 = root.optString("image_b64", "")
+                if (singleUrl.isNotEmpty() || singleB64.isNotEmpty()) {
                     framesList.add(
                         FrameEntry(
                             key = "latest",
@@ -532,6 +546,7 @@ private fun fetchLiveState(client: OkHttpClient, baseUrl: String): LiveState {
                             detections = root.optInt("latest_detections", 0),
                             maxConf = root.optDouble("latest_max_conf", 0.0),
                             imageUrl = singleUrl,
+                            imageB64 = singleB64,
                             timestamp = ""
                         )
                     )
