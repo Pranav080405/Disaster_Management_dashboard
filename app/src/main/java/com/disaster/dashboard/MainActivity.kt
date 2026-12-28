@@ -61,9 +61,12 @@ import coil.request.ImageRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.net.InetAddress
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 private val BgPrimary = Color(0xFF0D1117)
@@ -157,6 +160,7 @@ fun DashboardScreen() {
 
     val httpClient = remember {
         OkHttpClient.Builder()
+            .dns(ResilientDns())
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .build()
@@ -608,6 +612,55 @@ fun TunnelConfigDialog(
             }
         }
     )
+}
+
+private class ResilientDns : Dns {
+    private val dohClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        try {
+            return Dns.SYSTEM.lookup(hostname)
+        } catch (sysErr: UnknownHostException) {
+            val resolved = resolveViaDoh("https://1.1.1.1/dns-query?name=$hostname&type=A")
+                .ifEmpty { resolveViaDoh("https://8.8.8.8/resolve?name=$hostname&type=A") }
+            if (resolved.isNotEmpty()) {
+                return resolved
+            }
+            throw sysErr
+        }
+    }
+
+    private fun resolveViaDoh(url: String): List<InetAddress> {
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/dns-json")
+                .get()
+                .build()
+            dohClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                val body = resp.body?.string().orEmpty()
+                if (body.isBlank()) return emptyList()
+                val answers = JSONObject(body).optJSONArray("Answer") ?: return emptyList()
+                val addrs = mutableListOf<InetAddress>()
+                for (i in 0 until answers.length()) {
+                    val ans = answers.optJSONObject(i) ?: continue
+                    if (ans.optInt("type", 0) == 1) {
+                        val ip = ans.optString("data", "").trim()
+                        if (ip.isNotEmpty()) {
+                            addrs.add(InetAddress.getByName(ip))
+                        }
+                    }
+                }
+                addrs
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
 }
 
 private fun fetchTunnelPointer(client: OkHttpClient, workerUrl: String): TunnelPointer {
