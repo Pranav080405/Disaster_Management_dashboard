@@ -1,6 +1,6 @@
 # Disaster Management Dashboard (Zero-Cloud-Storage Live Stream)
 
-A real-time aerial human-detection system for disaster response with **zero cloud frame storage**. Sensitive annotated frames stay strictly in Colab's local memory (`deque(maxlen=60)`) and Google Drive, streamed directly to the Android app over an authenticated **Cloudflare Quick Tunnel**. **Cloudflare Workers KV** is used solely for ephemeral tunnel URL discovery.
+A real-time aerial human-detection system for disaster response with **zero cloud frame storage**. Sensitive annotated frames stay strictly in Colab's local memory (`deque(maxlen=60)`) and Google Drive, streamed directly to the Android app over an authenticated **ngrok HTTPS tunnel**. **Cloudflare Workers KV** is used solely for tunnel URL discovery.
 
 ---
 
@@ -13,7 +13,7 @@ A real-time aerial human-detection system for disaster response with **zero clou
 │ • YOLO11n @ 1 FPS (human classes)  │
 │ • In-memory deque(maxlen=60)       │
 │ • FastAPI /api/latest?since=<int>  │
-│ • cloudflared Quick Tunnel         │
+│ • ngrok HTTPS Tunnel               │
 └───────────┬──────────────┬─────────┘
             │              │
    PUT tunnel_url only     │ Direct HTTPS stream
@@ -51,7 +51,7 @@ Disaster_Management_dashboard/
 ├── cloudflare/
 │   └── worker.js                            # Cloudflare Worker pointer (reads DISASTER_KV)
 ├── colab/
-│   └── disaster_colab_firebase.py           # Colab edge pipeline (FastAPI + Quick Tunnel + KV)
+│   └── disaster_colab_firebase.py           # Colab edge pipeline (FastAPI + ngrok + KV)
 └── README.md
 ```
 
@@ -80,6 +80,7 @@ Disaster_Management_dashboard/
    * **API Secret:** The same `API_SECRET` string you set in Colab
 
 ### 4. Run the Colab Edge Pipeline
-1. Open [`colab/disaster_colab_firebase.py`](colab/disaster_colab_firebase.py) in Google Colab.
-2. Set `CF_API_TOKEN` and `API_SECRET` at the top of the script (`CF_ACCOUNT_ID` and `CF_NAMESPACE_ID` are pre-filled).
-3. Run the cell. Colab will start FastAPI on `127.0.0.1:8000`, launch a `trycloudflare.com` Quick Tunnel, publish the URL to Workers KV, and stream 1 FPS YOLO11n detections directly to your phone.
+1. Get a free **ngrok authtoken** from [dashboard.ngrok.com](https://dashboard.ngrok.com/get-started/your-authtoken) (optionally claim a free static domain under **Domains**).
+2. Open [`colab/disaster_colab_firebase.py`](colab/disaster_colab_firebase.py) in Google Colab.
+3. Set `NGROK_AUTHTOKEN`, `CF_API_TOKEN`, and `API_SECRET` at the top of the script (and optional `NGROK_DOMAIN` if you claimed one). `CF_ACCOUNT_ID` and `CF_NAMESPACE_ID` are pre-filled.
+4. Run the cell. Colab will start FastAPI on `127.0.0.1:8000`, open an ngrok HTTPS tunnel (verifying `/api/latest` responds before proceeding), publish the URL to Workers KV, and stream 1 FPS YOLO11n detections directly to your phone.

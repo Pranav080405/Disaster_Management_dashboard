@@ -699,6 +699,7 @@ private fun fetchLatestFrames(
         val req = Request.Builder()
             .url("$tunnelUrl/api/latest?since=$since")
             .header("Authorization", "Bearer $apiSecret")
+            .header("ngrok-skip-browser-warning", "true")
             .get()
             .build()
 

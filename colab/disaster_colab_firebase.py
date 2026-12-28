@@ -2,15 +2,12 @@
 from google.colab import drive
 drive.mount('/content/drive', force_remount=False)
 
-!pip install -q ultralytics huggingface_hub fastapi uvicorn requests
+!pip install -q ultralytics huggingface_hub fastapi uvicorn requests pyngrok
 
 import base64
 import csv
 import json
-import re
-import shutil
 import socket
-import subprocess
 import sys
 import threading
 import time
@@ -24,9 +21,13 @@ import torch
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Query
 from huggingface_hub import hf_hub_download
+from pyngrok import conf, ngrok
 from ultralytics import YOLO
 
-# --- 2. Cloudflare KV & Security Config ---
+# --- 2. Tunnel, Cloudflare KV & Security Config ---
+NGROK_AUTHTOKEN = "YOUR_NGROK_AUTHTOKEN"  # Free token from https://dashboard.ngrok.com/get-started/your-authtoken
+NGROK_DOMAIN = ""                         # Optional: free static domain (e.g. "your-name.ngrok-free.app")
+
 CF_ACCOUNT_ID = "455e2c0f47fd8141768a075e226f0cc9"
 CF_NAMESPACE_ID = "c9778601aaa0482da2535d3ad2f0284d"
 CF_API_TOKEN = "YOUR_CLOUDFLARE_API_TOKEN"
@@ -34,7 +35,6 @@ API_SECRET = "CHANGE_ME_STRONG_SECRET"
 
 # --- 3. Paths & Runtime Config ---
 PORT = 8000
-TUNNEL_WAIT_S = 90
 KEEP_SERVER_AFTER_DONE = True
 SIMULATE_REALTIME = True     # Pace video reading to wall-clock time as if recorded live
 INFER_INTERVAL_S = 1.0       # Sample & run YOLO inference at 1 FPS
@@ -114,71 +114,57 @@ def start_api_server():
     raise RuntimeError(f"FastAPI server failed to bind on 127.0.0.1:{PORT}")
 
 
-# --- 5. Cloudflare Quick Tunnel & Workers KV Discovery ---
+# --- 5. ngrok Tunnel & Cloudflare Workers KV Discovery ---
 def _stop_previous_tunnel():
-    prev_proc = getattr(sys, "_dm_tunnel", None)
-    if prev_proc is not None:
-        try:
-            prev_proc.terminate()
-            prev_proc.wait(timeout=3)
-        except Exception:
-            try:
-                prev_proc.kill()
-            except Exception:
-                pass
-        sys._dm_tunnel = None
-    subprocess.run(["pkill", "-9", "-x", "cloudflared"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for t in ngrok.get_tunnels():
+            ngrok.disconnect(t.public_url)
+    except Exception:
+        pass
+    try:
+        ngrok.kill()
+    except Exception:
+        pass
     time.sleep(0.5)
 
 
-def start_quick_tunnel() -> str:
-    exe = shutil.which("cloudflared")
-    if exe is None:
-        print("[tunnel] installing cloudflared...", flush=True)
-        subprocess.run(
-            "wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/"
-            "cloudflared-linux-amd64.deb -O /tmp/cf.deb && dpkg -i /tmp/cf.deb >/dev/null 2>&1",
-            shell=True,
-            check=False,
+def start_ngrok_tunnel() -> str:
+    if not NGROK_AUTHTOKEN or NGROK_AUTHTOKEN == "YOUR_NGROK_AUTHTOKEN":
+        raise RuntimeError(
+            "NGROK_AUTHTOKEN is not set. Get a free authtoken from "
+            "https://dashboard.ngrok.com/get-started/your-authtoken"
         )
-        exe = shutil.which("cloudflared")
-        if exe is None:
-            raise RuntimeError("cloudflared binary not available")
 
     _stop_previous_tunnel()
-    log_path = run_dir / "tunnel.log"
-    proc = subprocess.Popen(
-        [exe, "tunnel", "--url", f"http://127.0.0.1:{PORT}"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    sys._dm_tunnel = proc
+    conf.get_default().auth_token = NGROK_AUTHTOKEN.strip()
 
-    found = threading.Event()
-    holder: dict[str, str] = {}
+    kwargs = {"addr": PORT, "proto": "http"}
+    if NGROK_DOMAIN.strip():
+        kwargs["domain"] = NGROK_DOMAIN.strip()
 
-    def reader():
-        with open(log_path, "a", encoding="utf-8", errors="replace") as log_fh:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                log_fh.write(line)
-                log_fh.flush()
-                m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
-                if m and "url" not in holder:
-                    holder["url"] = m.group(0)
-                if "Registered tunnel connection" in line or "connection registered" in line.lower():
-                    if "url" in holder:
-                        found.set()
+    tunnel = ngrok.connect(**kwargs)
+    url = tunnel.public_url.rstrip("/")
+    if url.startswith("http://"):
+        url = "https://" + url[len("http://"):]
 
-    threading.Thread(target=reader, daemon=True).start()
-    found.wait(TUNNEL_WAIT_S)
-    url = holder.get("url")
-    if not url:
-        raise RuntimeError(f"Failed to capture trycloudflare.com URL within {TUNNEL_WAIT_S}s")
+    # Verify the tunnel actually reaches FastAPI (expect HTTP 401 without Bearer token)
+    for attempt in range(1, 6):
+        try:
+            resp = requests.get(
+                f"{url}/api/latest?since=0",
+                headers={"ngrok-skip-browser-warning": "true"},
+                timeout=8,
+            )
+            print(f"[tunnel] health check -> HTTP {resp.status_code} ({url})", flush=True)
+            if resp.status_code in (200, 401):
+                break
+        except Exception as exc:
+            print(f"[tunnel] health check attempt {attempt}/5 failed: {exc}", flush=True)
+        time.sleep(1.5)
+    else:
+        raise RuntimeError(f"ngrok tunnel {url} did not respond on /api/latest")
+
     (run_dir / "tunnel_url.txt").write_text(url + "\n", encoding="utf-8")
-    # Allow brief DNS propagation before publishing to Workers KV
-    time.sleep(10)
     return url
 
 
@@ -279,10 +265,10 @@ class LiveDroneStream:
         self._thread.join(timeout=2.0)
 
 
-# --- 7. Start FastAPI + Quick Tunnel + Publish URL to KV ---
+# --- 7. Start FastAPI + ngrok Tunnel + Publish URL to KV ---
 start_api_server()
-tunnel_url = start_quick_tunnel()
-print(f"\n{'=' * 78}\nEDGE TUNNEL URL\n  {tunnel_url}\n{'=' * 78}\n", flush=True)
+tunnel_url = start_ngrok_tunnel()
+print(f"\n{'=' * 78}\nEDGE TUNNEL URL (ngrok)\n  {tunnel_url}\n{'=' * 78}\n", flush=True)
 publish_tunnel_to_kv(tunnel_url, status="running")
 
 with state_lock:
