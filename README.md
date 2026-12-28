@@ -37,8 +37,9 @@ A real-time aerial human-detection system for disaster response. A Google Colab 
 * **Incremental Cursor Polling (`?since=<int>`):** The Android app requests only frames newer than its last received frame index, avoiding redundant downloads and preventing payload growth over long runs.
 * **Bearer Token Protection:** Every request to `/api/latest` requires `Authorization: Bearer <API_SECRET>` validated with constant-time `hmac.compare_digest`.
 * **Automatic Tunnel Re-Discovery:** When a Quick Tunnel expires or restarts, the Android client automatically re-queries `WORKER_POINTER_URL` to pick up the new `trycloudflare.com` URL.
-* **Sequential Live Playback:** When **LIVE** mode is active, the Android app steps through received frames one by one at **3-second intervals** without skipping frames.
-* **Image Metadata & Leaflet Flightpath Demonstrator:** Below the main frame viewer, a collapsible smaller tab panel displays all available per-frame metadata (`resolution`, `drone_sec`, `infer_ms`, `jpeg_bytes`, `model`, `gps`) alongside a **Map (Leaflet)** demonstrator tab ready to read `frame.metadata.gps` (`latitude`, `longitude`, `altitude_m`, `heading_deg`) and plot live drone position and flightpath.
+* **Sequential Live Playback:** When **LIVE** mode is active, the dashboard steps through received frames one by one at **3-second intervals** without skipping frames.
+* **Web Dashboard + Android APK:** View the stream either in the native Android APK or in any desktop/mobile browser via **`https://<your-worker>.workers.dev/dashboard`** (permanent URL) or directly at **`https://<tunnel>.trycloudflare.com/`** — both protected by `API_SECRET`.
+* **Image Metadata & Leaflet Flightpath Demonstrator:** A smaller Metadata / Map panel displays all available per-frame metadata (`resolution`, `drone_sec`, `infer_ms`, `jpeg_bytes`, `model`, `gps`) alongside a **Map (Leaflet)** tab (using real **Leaflet.js** in the web dashboard and a Compose Canvas preview in the Android app) ready to plot live drone position and flightpath from `frame.metadata.gps`.
 
 ---
 
