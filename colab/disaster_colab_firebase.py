@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import cv2
@@ -38,10 +38,12 @@ KEEP_SERVER_AFTER_DONE = True
 SIMULATE_REALTIME = True     # Pace video reading to wall-clock time as if recorded live
 INFER_INTERVAL_S = 1.0       # Sample & run YOLO inference at 1 FPS
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
 input_dir = Path("/content/drive/MyDrive/kerala_flood_dataset")
 video_path = input_dir / "kerala.mp4"
 base_output_dir = Path("/content/drive/MyDrive/kerala_datatset_output_folder")
-run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+run_timestamp = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
 run_dir = base_output_dir / f"run_{run_timestamp}"
 run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -355,6 +357,25 @@ try:
                 cv2.putText(img, tag, (tx, ty), font, scale, (0, 0, 0), thick + 1, cv2.LINE_AA)
                 cv2.putText(img, tag, (tx, ty), font, scale, (0, 255, 0), thick, cv2.LINE_AA)
 
+        # Draw detection count overlay directly on the frame
+        overlay_text = f"Detections: {n_det}"
+        ov_font = cv2.FONT_HERSHEY_SIMPLEX
+        ov_scale = 0.7
+        ov_thick = 2
+        (ow, oh), _ = cv2.getTextSize(overlay_text, ov_font, ov_scale, ov_thick)
+        cv2.rectangle(img, (10, 10), (22 + ow, 22 + oh), (13, 17, 23), -1)
+        cv2.rectangle(img, (10, 10), (22 + ow, 22 + oh), (63, 185, 80) if n_det > 0 else (48, 54, 61), 1)
+        cv2.putText(
+            img,
+            overlay_text,
+            (16, 16 + oh),
+            ov_font,
+            ov_scale,
+            (63, 185, 80) if n_det > 0 else (230, 237, 243),
+            ov_thick,
+            cv2.LINE_AA,
+        )
+
         cv2.imwrite(str(out_path), img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         draw_write_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -373,7 +394,7 @@ try:
                 "detections": n_det,
                 "max_conf": round(max_conf, 4),
                 "image_b64": image_b64,
-                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "timestamp": datetime.now(IST).isoformat(timespec="seconds"),
             })
             run_state["latest_frame"] = saved_idx
             run_state["processed"] = saved_idx

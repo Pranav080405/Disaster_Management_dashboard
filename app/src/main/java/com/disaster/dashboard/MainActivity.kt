@@ -324,16 +324,6 @@ fun DashboardScreen() {
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            val detCount = currentFrame?.detections ?: 0
-            BadgePill(
-                text = "det: $detCount",
-                bg = if (detCount > 0) Color(0xFF3B1D1E) else BgBadge,
-                border = if (detCount > 0) AccentRed else BorderColor,
-                textColor = if (detCount > 0) Color(0xFFFFB4AE) else TextPrimary
-            )
-
-            Spacer(modifier = Modifier.width(8.dp))
-
             OutlinedButton(
                 onClick = { showConfigDialog = true },
                 shape = RoundedCornerShape(6.dp),
@@ -379,7 +369,7 @@ fun DashboardScreen() {
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             val caption = if (currentFrame != null) {
-                "${currentFrame.frameName}  |  ${selectedIndex + 1} / ${visibleFrames.size}  |  max_conf: ${"%.2f".format(currentFrame.maxConf)}"
+                "frame ${selectedIndex + 1}/${visibleFrames.size}  |  max_conf: ${"%.2f".format(currentFrame.maxConf)}"
             } else {
                 "Processed: ${liveState.processed}  |  Total detections: ${liveState.totalDetections}"
             }
@@ -441,6 +431,18 @@ fun DashboardScreen() {
                         fontWeight = FontWeight.Bold
                     )
                 }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Drone Telemetry Placeholder Bar (Latitude, Longitude, Altitude)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TelemetryPlaceholderBox(label = "Lat", modifier = Modifier.weight(1f))
+                TelemetryPlaceholderBox(label = "Lon", modifier = Modifier.weight(1f))
+                TelemetryPlaceholderBox(label = "Alt", modifier = Modifier.weight(1f))
             }
         }
     }
@@ -518,18 +520,19 @@ fun ZoomableFrameImage(imageB64: String, contentDescription: String) {
 }
 
 @Composable
-fun BadgePill(text: String, bg: Color, border: Color, textColor: Color) {
-    Box(
-        modifier = Modifier
+fun TelemetryPlaceholderBox(label: String, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
             .clip(RoundedCornerShape(6.dp))
-            .background(bg)
-            .border(1.dp, border, RoundedCornerShape(6.dp))
-            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .background(BgBadge)
+            .border(1.dp, BorderColor, RoundedCornerShape(6.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = text,
-            color = textColor,
-            fontSize = 13.sp,
+            text = "$label:",
+            color = TextMuted,
+            fontSize = 12.sp,
             fontWeight = FontWeight.Medium
         )
     }
