@@ -61,7 +61,7 @@ run_state = {
     "total_detections": 0,
 }
 
-api_app = FastAPI(title="Disaster Management Edge Stream")
+api_app = FastAPI(title="EVADE — Edge Video Analytics for Disasters & Emergencies")
 
 
 @api_app.get("/api/latest")

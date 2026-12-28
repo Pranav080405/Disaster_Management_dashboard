@@ -6,6 +6,7 @@ import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -51,6 +53,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -295,47 +298,93 @@ fun DashboardScreen() {
             .safeDrawingPadding()
     ) {
         // Header
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(BgHeader)
                 .border(1.dp, BorderColor)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Disaster Management",
-                    color = TextPrimary,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                val sub = buildString {
-                    if (liveState.runName.isNotEmpty()) append(liveState.runName) else append("No active run")
-                    if (liveState.status.isNotEmpty()) append(" • ${liveState.status}")
-                }
-                Text(
-                    text = sub,
-                    color = TextMuted,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            Spacer(modifier = Modifier.width(8.dp))
-
-            OutlinedButton(
-                onClick = { showConfigDialog = true },
-                shape = RoundedCornerShape(6.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.height(32.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("Config", fontSize = 12.sp, color = TextPrimary)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.evade_logo),
+                        contentDescription = "EVADE Logo",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.White)
+                            .padding(3.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.isro_logo),
+                            contentDescription = "ISRO Logo",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "EVADE",
+                            color = TextPrimary,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            lineHeight = 19.sp,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = "Edge Video Analytics for Disasters & Emergencies",
+                            color = Color(0xFF7DD3FC),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            lineHeight = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                OutlinedButton(
+                    onClick = { showConfigDialog = true },
+                    shape = RoundedCornerShape(6.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    Text("Config", fontSize = 12.sp, color = TextPrimary)
+                }
             }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            val sub = buildString {
+                if (liveState.runName.isNotEmpty()) append(liveState.runName) else append("No active run")
+                if (liveState.status.isNotEmpty()) append(" • ${liveState.status}")
+            }
+            Text(
+                text = sub,
+                color = TextMuted,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
 
         // Main Image Viewer
@@ -396,11 +445,10 @@ fun DashboardScreen() {
                     OutlinedButton(
                         onClick = {
                             if (visibleFrames.isNotEmpty() && selectedIndex > 0) {
-                                autoFollowLive = false
                                 selectedIndex -= 1
                             }
                         },
-                        enabled = visibleFrames.isNotEmpty() && selectedIndex > 0
+                        enabled = !autoFollowLive && visibleFrames.isNotEmpty() && selectedIndex > 0
                     ) {
                         Text("Prev", fontSize = 12.sp)
                     }
@@ -409,12 +457,9 @@ fun DashboardScreen() {
                         onClick = {
                             if (visibleFrames.isNotEmpty() && selectedIndex < visibleFrames.lastIndex) {
                                 selectedIndex += 1
-                                if (selectedIndex == visibleFrames.lastIndex) {
-                                    autoFollowLive = true
-                                }
                             }
                         },
-                        enabled = visibleFrames.isNotEmpty() && selectedIndex < visibleFrames.lastIndex
+                        enabled = !autoFollowLive && visibleFrames.isNotEmpty() && selectedIndex < visibleFrames.lastIndex
                     ) {
                         Text("Next", fontSize = 12.sp)
                     }
@@ -425,13 +470,13 @@ fun DashboardScreen() {
                         autoFollowLive = !autoFollowLive
                     },
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = if (autoFollowLive) AccentGreen else BgBadge
+                        containerColor = if (autoFollowLive) Color(0xFF0EA5E9) else Color(0xFF10B981)
                     )
                 ) {
                     Text(
-                        text = if (autoFollowLive) "LIVE" else "PAUSED",
+                        text = if (autoFollowLive) "Pause" else "Resume",
                         fontSize = 12.sp,
-                        color = TextPrimary,
+                        color = Color.White,
                         fontWeight = FontWeight.Bold
                     )
                 }
