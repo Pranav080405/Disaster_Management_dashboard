@@ -9,6 +9,7 @@ import csv
 import json
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -84,6 +85,12 @@ def get_latest_frames(
         }
 
 
+class _BackgroundUvicornServer(uvicorn.Server):
+    def install_signal_handlers(self):
+        # Signal handlers can only be registered on the main thread
+        pass
+
+
 def start_api_server():
     prev_srv = getattr(sys, "_dm_uvicorn", None)
     if prev_srv is not None:
@@ -91,10 +98,20 @@ def start_api_server():
         time.sleep(0.5)
 
     config = uvicorn.Config(api_app, host="127.0.0.1", port=PORT, log_level="warning")
-    server = uvicorn.Server(config)
+    server = _BackgroundUvicornServer(config)
     sys._dm_uvicorn = server
     threading.Thread(target=server.run, daemon=True).start()
-    print(f"[api] FastAPI server listening on 127.0.0.1:{PORT}", flush=True)
+
+    deadline = time.perf_counter() + 10.0
+    while time.perf_counter() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", PORT), timeout=0.5):
+                print(f"[api] FastAPI server listening on 127.0.0.1:{PORT}", flush=True)
+                return
+        except OSError:
+            time.sleep(0.2)
+
+    raise RuntimeError(f"FastAPI server failed to bind on 127.0.0.1:{PORT}")
 
 
 # --- 5. Cloudflare Quick Tunnel & Workers KV Discovery ---
@@ -160,6 +177,8 @@ def start_quick_tunnel() -> str:
     if not url:
         raise RuntimeError(f"Failed to capture trycloudflare.com URL within {TUNNEL_WAIT_S}s")
     (run_dir / "tunnel_url.txt").write_text(url + "\n", encoding="utf-8")
+    # Allow brief DNS propagation before publishing to Workers KV
+    time.sleep(10)
     return url
 
 
