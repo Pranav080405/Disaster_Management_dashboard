@@ -54,6 +54,11 @@ Disaster_Management_dashboard/
 │   └── worker.js                            # Cloudflare Worker pointer (reads DISASTER_KV)
 ├── colab/
 │   └── disaster_colab_firebase.py           # Colab edge pipeline (FastAPI + ngrok + KV)
+├── pi/
+│   ├── hover_pi.py                          # Unified Raspberry Pi edge pipeline (Python 3.9+)
+│   ├── cattle.py                            # Cattle video preset launcher
+│   ├── people.py                            # People video preset launcher
+│   └── parrot.py                            # Parrot Sequoia RGB image preset launcher
 └── README.md
 ```
 
@@ -85,4 +90,23 @@ Disaster_Management_dashboard/
 1. Get a free **ngrok authtoken** from [dashboard.ngrok.com](https://dashboard.ngrok.com/get-started/your-authtoken) (optionally claim a free static domain under **Domains**).
 2. Open [`colab/disaster_colab_firebase.py`](colab/disaster_colab_firebase.py) in Google Colab.
 3. Set `NGROK_AUTHTOKEN`, `CF_API_TOKEN`, and `API_SECRET` at the top of the script (and optional `NGROK_DOMAIN` if you claimed one). `CF_ACCOUNT_ID` and `CF_NAMESPACE_ID` are pre-filled.
-4. Run the cell. Colab will start FastAPI on `127.0.0.1:8000`, open an ngrok HTTPS tunnel (verifying `/api/latest` responds before proceeding), publish the URL to Workers KV, and stream 1 FPS YOLO11n detections directly to your phone.
+4. Run the cell. Colab will start FastAPI on `127.0.0.1:8000`, open an ngrok HTTPS tunnel (verifying `/api/latest` responds before proceeding), publish the URL to Workers KV, and stream 1 FPS YOLO detections directly to your phone.
+
+### 5. Run on Raspberry Pi (`pi/`)
+1. Install Python dependencies in your Pi environment (Python 3.9.12+ supported):
+   ```bash
+   pip install ultralytics fastapi uvicorn requests pyngrok pillow opencv-python-headless numpy huggingface_hub
+   ```
+2. Export your secrets (or edit the top of `pi/hover_pi.py`):
+   ```bash
+   export NGROK_AUTHTOKEN="your_ngrok_authtoken"
+   export CF_API_TOKEN="your_cloudflare_api_token"
+   export API_SECRET="your_api_secret"
+   ```
+3. Run any preset directly (loads local offline weights from `/home/pi4b/PiProjects/disaster_management/weights/` if present, writes `640×640` annotated frames to `/home/pi4b/PiProjects/disaster_management/output/<YYYY-MM-DD_HH-MM-SS>/`, and saves detailed latency stats to `latency_logs/latency_log.txt`):
+   ```bash
+   python pi/cattle.py
+   python pi/people.py
+   python pi/parrot.py
+   ```
+   Optional flags: `--imgsz 640` (faster on Pi 4B CPU), `--serve-latest` (re-serve the latest IST output folder without re-running inference), `--no-realtime`.
