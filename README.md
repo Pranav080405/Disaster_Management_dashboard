@@ -1,8 +1,7 @@
-# REACH — Real-time Edge Analytics for Crisis Help
+# REACH
+**Real-time Edge Analytics for Crisis Help**
 
-**Live UAV Video Intelligence for Disaster Response**
-
-A real-time aerial human-detection system for disaster response with **zero cloud frame storage**. Sensitive annotated frames stay strictly in Colab's local memory (`deque(maxlen=60)`) and Google Drive, resized to `640×640` and streamed directly to the Android app over an authenticated **ngrok HTTPS tunnel**. **Cloudflare Workers KV** is used solely for tunnel URL discovery.
+A modular real-time aerial object-detection system for disaster response with **zero cloud frame storage**. Sensitive annotated frames stay strictly in Colab's local memory (`deque(maxlen=60)`) and Google Drive, resized to `640×640` and streamed directly to the frozen Android app over an authenticated **ngrok HTTPS tunnel**. Datasets (video or RGB images) and YOLO models are switched purely in Colab without modifying the Android APK. **Cloudflare Workers KV** is used solely for tunnel URL discovery.
 
 ---
 
@@ -12,7 +11,7 @@ A real-time aerial human-detection system for disaster response with **zero clou
 ┌────────────────────────────────────┐
 │ Google Colab (Edge Pipeline)       │
 │ • Video stream OR RGB image folder │
-│ • YOLO11n @ 1 FPS (human classes)  │
+│ • Configurable YOLO model @ 1 FPS  │
 │ • 640×640 letterbox + overlay      │
 │ • In-memory deque(maxlen=60)       │
 │ • FastAPI /api/latest?since=<int>  │

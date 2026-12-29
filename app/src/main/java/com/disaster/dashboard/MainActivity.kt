@@ -58,12 +58,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.AndroidViewModel
@@ -515,39 +512,20 @@ private fun DashboardHeader(
                 Spacer(modifier = Modifier.width(if (compact) 8.dp else 10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = buildAnnotatedString {
-                            withStyle(
-                                SpanStyle(
-                                    color = TextPrimary,
-                                    fontSize = if (compact) 15.sp else 17.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            ) {
-                                append("REACH")
-                            }
-                            if (!compact) {
-                                withStyle(
-                                    SpanStyle(
-                                        color = Color(0xFFBAE6FD),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                ) {
-                                    append(" — Real-time Edge Analytics for Crisis Help")
-                                }
-                            }
-                        },
-                        lineHeight = if (compact) 16.sp else 18.sp,
-                        maxLines = if (compact) 1 else 2,
-                        overflow = TextOverflow.Ellipsis
+                        text = "REACH",
+                        color = TextPrimary,
+                        fontSize = if (compact) 15.sp else 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = if (compact) 17.sp else 19.sp,
+                        maxLines = 1
                     )
                     if (!compact) {
                         Text(
-                            text = "Live UAV Video Intelligence for Disaster Response",
+                            text = "Real-time Edge Analytics for Crisis Help",
                             color = Color(0xFF7DD3FC),
-                            fontSize = 10.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
-                            lineHeight = 12.sp,
+                            lineHeight = 13.sp,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -574,19 +552,10 @@ private fun DashboardHeader(
             Spacer(modifier = Modifier.height(3.dp))
             Text(
                 text = "Real-time Edge Analytics for Crisis Help",
-                color = Color(0xFFBAE6FD),
-                fontSize = 9.sp,
-                fontWeight = FontWeight.Medium,
-                lineHeight = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = "Live UAV Video Intelligence for Disaster Response",
                 color = Color(0xFF7DD3FC),
-                fontSize = 9.sp,
+                fontSize = 10.sp,
                 fontWeight = FontWeight.Medium,
-                lineHeight = 11.sp,
+                lineHeight = 12.sp,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
@@ -674,7 +643,7 @@ private fun ControlsPanel(
 ) {
     Column(modifier = modifier) {
         val caption = if (currentFrame != null) {
-            "frame ${selectedIndex + 1}/$totalFrames  |  max_conf: ${"%.2f".format(currentFrame.maxConf)}"
+            "frame ${selectedIndex + 1}/$totalFrames"
         } else {
             "Processed: $processed  |  Total detections: $totalDetections"
         }

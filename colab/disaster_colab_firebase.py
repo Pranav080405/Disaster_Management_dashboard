@@ -36,20 +36,38 @@ CF_NAMESPACE_ID = "c9778601aaa0482da2535d3ad2f0284d"
 CF_API_TOKEN = "YOUR_CLOUDFLARE_API_TOKEN"
 API_SECRET = "CHANGE_ME_STRONG_SECRET"
 
-# --- 3. Paths & Runtime Config ---
+# --- 3. Paths, Model & Runtime Config (Modular: edit only here; Android APK stays frozen) ---
 PORT = 8000
 KEEP_SERVER_AFTER_DONE = True
 SIMULATE_REALTIME = True     # Pace video/image feed to wall-clock time as if recorded live
 INFER_INTERVAL_S = 1.0       # Sample & run YOLO inference at 1 FPS
 OUTPUT_SIZE = (640, 640)     # Resize annotated images to 640x640 to conserve 1GB ngrok bandwidth
 
+# Detector configuration (switch model/dataset here without changing the Android APK)
+# Cattle detector weights: nsagatov1/cattle-detection-yolov8 (aerial/drone YOLOv8)
+# Human detector preset: MODEL_HF_REPO = "dronefreak/visdrone-yolo11n", TARGET_CLASSES = {"pedestrian", "people", "person"}, LABEL_TAG = "P", CONF_THRESHOLD = 0.20
+MODEL_WEIGHTS_PATH = ""                              # Optional local/Drive .pt path (overrides HF download)
+MODEL_HF_REPO = "nsagatov1/cattle-detection-yolov8"
+MODEL_HF_FILE = "best.pt"
+TARGET_CLASSES = None                                # None = all classes in model; or set e.g. {"pedestrian", "people", "person"}
+LABEL_TAG = "C"
+CONF_THRESHOLD = 0.05
+IOU_THRESHOLD = 0.50
+IMG_SIZE = 1280
+BOX_THICKNESS = 2
+LABEL_SCALE = 0.55
+
 IST = timezone(timedelta(hours=5, minutes=30))
 
-input_dir = Path("/content/drive/MyDrive/parrot_images_full")
-if not input_dir.exists() and Path("/content/drive/MyDrive/parrot_images").exists():
-    input_dir = Path("/content/drive/MyDrive/parrot_images")
+input_dir = Path("/content/drive/MyDrive/kerala_flood_dataset")
+PREFERRED_VIDEO_NAME = "cattle_dataset.mp4"          # Preferred video if present; falls back to first video or RGB images
 
-base_output_dir = Path("/content/drive/MyDrive/parrot_images_output_folder")
+old_output_dir = Path("/content/drive/MyDrive/kerala_datatset_output_folder")
+base_output_dir = Path("/content/drive/MyDrive/disaster_dataset_output_folder")
+if old_output_dir.exists() and not base_output_dir.exists():
+    old_output_dir.rename(base_output_dir)
+    print(f"Renamed output folder: {old_output_dir} -> {base_output_dir}", flush=True)
+
 run_timestamp = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
 run_dir = base_output_dir / f"run_{run_timestamp}"
 run_dir.mkdir(parents=True, exist_ok=True)
@@ -58,7 +76,10 @@ VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".m4v", ".ts", ".webm"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 
-def discover_input_source(folder: Path) -> tuple[str, Path | list[Path]]:
+def discover_input_source(
+    folder: Path,
+    preferred_video_name: str = PREFERRED_VIDEO_NAME,
+) -> tuple[str, Path | list[Path]]:
     """Return ('video', video_path) if a video exists, else ('images', rgb_image_paths)."""
     assert folder.exists() and folder.is_dir(), f"Input directory not found: {folder}"
     files = sorted(
@@ -68,8 +89,11 @@ def discover_input_source(folder: Path) -> tuple[str, Path | list[Path]]:
 
     videos = [p for p in files if p.suffix.lower() in VIDEO_EXTENSIONS]
     if videos:
-        preferred = [p for p in videos if p.name.lower() == "kerala.mp4"]
-        return "video", (preferred[0] if preferred else videos[0])
+        if preferred_video_name.strip():
+            preferred = [p for p in videos if p.name.lower() == preferred_video_name.strip().lower()]
+            if preferred:
+                return "video", preferred[0]
+        return "video", videos[0]
 
     # No video found: fall back to RGB images (skipping video-to-frame extraction).
     # Prefer *_RGB.* files (e.g. Parrot Sequoia *_RGB.JPG) so multispectral bands are ignored.
@@ -109,8 +133,8 @@ run_state = {
 }
 
 api_app = FastAPI(
-    title="REACH — Real-time Edge Analytics for Crisis Help",
-    description="Live UAV Video Intelligence for Disaster Response",
+    title="REACH",
+    description="Real-time Edge Analytics for Crisis Help",
 )
 
 
@@ -448,15 +472,23 @@ with state_lock:
     run_state["status"] = "running_inference"
 
 # --- 8. Load Model & Run Live Edge Inference ---
-weights_path = hf_hub_download(repo_id="dronefreak/visdrone-yolo11n", filename="best.pt")
+if MODEL_WEIGHTS_PATH.strip():
+    weights_path = MODEL_WEIGHTS_PATH.strip()
+else:
+    weights_path = hf_hub_download(repo_id=MODEL_HF_REPO, filename=MODEL_HF_FILE)
 model = YOLO(weights_path)
 
-human_class_ids = [
-    int(idx) for idx, name in model.names.items()
-    if str(name).strip().lower() in {"pedestrian", "people", "person"}
-]
+if TARGET_CLASSES:
+    allowed_classes = {str(c).strip().lower() for c in TARGET_CLASSES}
+    target_class_ids = [
+        int(idx) for idx, name in model.names.items()
+        if str(name).strip().lower() in allowed_classes
+    ]
+else:
+    target_class_ids = None
+
 device = 0 if torch.cuda.is_available() else "cpu"
-print("Using device:", device, flush=True)
+print(f"Using device: {device} | model={MODEL_WEIGHTS_PATH.strip() or MODEL_HF_REPO} | tag={LABEL_TAG}", flush=True)
 
 if source_kind == "video":
     stream = LiveDroneStream(source_target, simulate_realtime=SIMULATE_REALTIME).start()
@@ -511,10 +543,10 @@ try:
         t0 = time.perf_counter()
         res = model.predict(
             source=frame,
-            imgsz=1280,
-            conf=0.20,
-            iou=0.50,
-            classes=human_class_ids if human_class_ids else None,
+            imgsz=IMG_SIZE,
+            conf=CONF_THRESHOLD,
+            iou=IOU_THRESHOLD,
+            classes=target_class_ids if target_class_ids else None,
             device=device,
             save=False,
             verbose=False,
@@ -538,11 +570,11 @@ try:
                 ry1 = max(0, min(out_h - 1, int(round(y1 * scale_xy + pad_y))))
                 rx2 = max(0, min(out_w - 1, int(round(x2 * scale_xy + pad_x))))
                 ry2 = max(0, min(out_h - 1, int(round(y2 * scale_xy + pad_y))))
-                cv2.rectangle(img, (rx1, ry1), (rx2, ry2), (0, 255, 0), 1)
+                cv2.rectangle(img, (rx1, ry1), (rx2, ry2), (0, 255, 0), BOX_THICKNESS)
 
-                tag = "P"
+                tag = LABEL_TAG
                 font = cv2.FONT_HERSHEY_SIMPLEX
-                scale = 0.35
+                scale = LABEL_SCALE
                 thick = 1
                 (tw, th), _ = cv2.getTextSize(tag, font, scale, thick)
                 ty = ry1 - 2 if ry1 - th - 4 >= 0 else min(out_h - 2, ry1 + th + 2)
@@ -603,7 +635,7 @@ try:
         csv_rows.append({
             "frame": out_name,
             "drone_sec": round(pos_sec, 2),
-            "human_detections": n_det,
+            "detections": n_det,
             "max_conf": round(max_conf, 4),
             "lat": "" if gps_meta.get("lat") is None else gps_meta["lat"],
             "lon": "" if gps_meta.get("lon") is None else gps_meta["lon"],
@@ -631,7 +663,7 @@ finally:
 
 csv_path = run_dir / "detections_summary.csv"
 with open(csv_path, "w", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=["frame", "drone_sec", "human_detections", "max_conf", "lat", "lon", "alt"])
+    writer = csv.DictWriter(f, fieldnames=["frame", "drone_sec", "detections", "max_conf", "lat", "lon", "alt"])
     writer.writeheader()
     writer.writerows(csv_rows)
 
