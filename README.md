@@ -109,4 +109,4 @@ Disaster_Management_dashboard/
    python pi/people.py
    python pi/parrot.py
    ```
-   Optional flags: `--imgsz 640` (faster on Pi 4B CPU), `--serve-latest` (re-serve the latest IST output folder without re-running inference), `--no-realtime`.
+   Optional flags: `--imgsz 1280` (higher resolution if needed; default is `640` with `640×640` pre-resize for Pi 4B CPU speed), `--serve-latest` (re-serve the latest IST output folder without re-running inference), `--no-realtime`.

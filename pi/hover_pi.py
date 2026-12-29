@@ -64,7 +64,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "label_tag": "C",
         "conf": 0.05,
         "iou": 0.50,
-        "imgsz": 1280,
+        "imgsz": 640,
         "box_thickness": 2,
         "label_scale": 0.55,
     },
@@ -77,7 +77,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "label_tag": "P",
         "conf": 0.20,
         "iou": 0.50,
-        "imgsz": 1280,
+        "imgsz": 640,
         "box_thickness": 1,
         "label_scale": 0.35,
     },
@@ -90,7 +90,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "label_tag": "P",
         "conf": 0.20,
         "iou": 0.50,
-        "imgsz": 1280,
+        "imgsz": 640,
         "box_thickness": 1,
         "label_scale": 0.35,
     },
@@ -867,8 +867,18 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 out_path = run_dir / out_name
 
                 t0 = time.perf_counter()
+                pre_resize = imgsz <= max(OUTPUT_SIZE)
+                if pre_resize:
+                    img, _, _, _ = resize_with_letterbox(frame, OUTPUT_SIZE)
+                    infer_source = img
+                    scale_xy, pad_x, pad_y = 1.0, 0, 0
+                else:
+                    infer_source = frame
+                pre_resize_ms = (time.perf_counter() - t0) * 1000.0
+
+                t0 = time.perf_counter()
                 res = model.predict(
-                    source=frame,
+                    source=infer_source,
                     imgsz=imgsz,
                     conf=conf_thresh,
                     iou=iou_thresh,
@@ -880,7 +890,8 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 infer_ms = (time.perf_counter() - t0) * 1000.0
 
                 t0 = time.perf_counter()
-                img, scale_xy, pad_x, pad_y = resize_with_letterbox(frame, OUTPUT_SIZE)
+                if not pre_resize:
+                    img, scale_xy, pad_x, pad_y = resize_with_letterbox(frame, OUTPUT_SIZE)
                 out_w, out_h = OUTPUT_SIZE
                 boxes = res.boxes
                 n_det = 0 if boxes is None else len(boxes)
@@ -922,7 +933,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
                     ov_thick,
                     cv2.LINE_AA,
                 )
-                draw_ms = (time.perf_counter() - t0) * 1000.0
+                draw_ms = pre_resize_ms + (time.perf_counter() - t0) * 1000.0
 
                 t0 = time.perf_counter()
                 cv2.imwrite(str(out_path), img, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_DISK_QUALITY])
