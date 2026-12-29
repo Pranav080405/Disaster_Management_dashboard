@@ -7,6 +7,7 @@ drive.mount('/content/drive', force_remount=False)
 import base64
 import csv
 import json
+import math
 import socket
 import sys
 import threading
@@ -22,6 +23,7 @@ import torch
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Query
 from huggingface_hub import hf_hub_download
+from PIL import ExifTags, Image
 from pyngrok import conf, ngrok
 from ultralytics import YOLO
 
@@ -302,15 +304,90 @@ class LiveDroneStream:
         self.cap.release()
 
     def grab_latest(self, last_seq: int):
-        """Return (frame, pos_sec, seq, ended) for the newest available live frame."""
+        """Return (frame, pos_sec, seq, ended, gps_meta) for the newest available live frame."""
         with self._lock:
             if self._latest_frame is None or self._latest_seq == last_seq:
-                return None, self._latest_pos_sec, last_seq, self._ended
-            return self._latest_frame.copy(), self._latest_pos_sec, self._latest_seq, self._ended
+                return None, self._latest_pos_sec, last_seq, self._ended, None
+            return (
+                self._latest_frame.copy(),
+                self._latest_pos_sec,
+                self._latest_seq,
+                self._ended,
+                {"lat": None, "lon": None, "alt": None},
+            )
 
     def stop(self):
         self._stop = True
         self._thread.join(timeout=2.0)
+
+
+def _ratio_to_float(val) -> float | None:
+    if val is None:
+        return None
+    try:
+        if isinstance(val, tuple) and len(val) == 2:
+            num, den = float(val[0]), float(val[1])
+            out = num / den if den != 0 else None
+        else:
+            out = float(val)
+        return out if (out is not None and math.isfinite(out)) else None
+    except Exception:
+        return None
+
+
+def _parse_dms(dms, ref) -> float | None:
+    if not dms or len(dms) != 3:
+        return None
+    d = _ratio_to_float(dms[0])
+    m = _ratio_to_float(dms[1])
+    s = _ratio_to_float(dms[2])
+    if d is None or m is None or s is None:
+        return None
+    deg = d + m / 60.0 + s / 3600.0
+    if isinstance(ref, bytes):
+        ref = ref.decode("ascii", errors="ignore")
+    if str(ref).strip().upper() in {"S", "W"}:
+        deg = -deg
+    return deg if math.isfinite(deg) else None
+
+
+def extract_gps_metadata(img_path: Path) -> dict[str, float | None]:
+    """Extract lat, lon, alt from image EXIF GPS tags when available; otherwise None."""
+    meta: dict[str, float | None] = {"lat": None, "lon": None, "alt": None}
+    try:
+        with Image.open(img_path) as im:
+            gps_info = {}
+            exif = im.getexif()
+            if exif:
+                gps_ifd = exif.get_ifd(0x8825)
+                if gps_ifd:
+                    gps_info = dict(gps_ifd)
+            if not gps_info and hasattr(im, "_getexif"):
+                legacy = im._getexif() or {}
+                for tag_id, val in legacy.items():
+                    if ExifTags.TAGS.get(tag_id) == "GPSInfo" and isinstance(val, dict):
+                        gps_info = val
+                        break
+            if not gps_info:
+                return meta
+
+            lat = _parse_dms(gps_info.get(2), gps_info.get(1, "N"))
+            lon = _parse_dms(gps_info.get(4), gps_info.get(3, "E"))
+            alt = _ratio_to_float(gps_info.get(6))
+            if alt is not None:
+                alt_ref = gps_info.get(5, 0)
+                if isinstance(alt_ref, bytes):
+                    alt_ref = int.from_bytes(alt_ref, "big")
+                if alt_ref == 1:
+                    alt = -alt
+                alt = round(alt, 2)
+
+            meta["lat"] = round(lat, 6) if lat is not None else None
+            meta["lon"] = round(lon, 6) if lon is not None else None
+            meta["alt"] = alt
+    except Exception:
+        pass
+    return meta
 
 
 class LiveImageStream:
@@ -335,8 +412,9 @@ class LiveImageStream:
             if frame is None:
                 print(f"[warn] Skipping unreadable RGB image: {img_path.name}", flush=True)
                 continue
-            return frame, pos_sec, seq, (self._index >= len(self.image_paths))
-        return None, (self._index * self.interval_s), last_seq, True
+            gps_meta = extract_gps_metadata(img_path)
+            return frame, pos_sec, seq, (self._index >= len(self.image_paths)), gps_meta
+        return None, (self._index * self.interval_s), last_seq, True, None
 
     def stop(self):
         pass
@@ -413,12 +491,13 @@ try:
                 time.sleep(min(0.05, next_tick_wall - now))
                 continue
 
-        frame, pos_sec, seq, ended = stream.grab_latest(last_seq)
+        frame, pos_sec, seq, ended, gps_meta = stream.grab_latest(last_seq)
         if frame is None:
             if ended:
                 break
             time.sleep(0.02)
             continue
+        gps_meta = gps_meta or {"lat": None, "lon": None, "alt": None}
 
         last_seq = seq
         t_frame_start = time.perf_counter()
@@ -508,6 +587,9 @@ try:
                 "frame_name": out_name,
                 "detections": n_det,
                 "max_conf": round(max_conf, 4),
+                "lat": gps_meta.get("lat"),
+                "lon": gps_meta.get("lon"),
+                "alt": gps_meta.get("alt"),
                 "image_b64": image_b64,
                 "timestamp": datetime.now(IST).isoformat(timespec="seconds"),
             })
@@ -523,6 +605,9 @@ try:
             "drone_sec": round(pos_sec, 2),
             "human_detections": n_det,
             "max_conf": round(max_conf, 4),
+            "lat": "" if gps_meta.get("lat") is None else gps_meta["lat"],
+            "lon": "" if gps_meta.get("lon") is None else gps_meta["lon"],
+            "alt": "" if gps_meta.get("alt") is None else gps_meta["alt"],
         })
         latency_rows.append({
             "frame": out_name,
@@ -546,7 +631,7 @@ finally:
 
 csv_path = run_dir / "detections_summary.csv"
 with open(csv_path, "w", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=["frame", "drone_sec", "human_detections", "max_conf"])
+    writer = csv.DictWriter(f, fieldnames=["frame", "drone_sec", "human_detections", "max_conf", "lat", "lon", "alt"])
     writer.writeheader()
     writer.writerows(csv_rows)
 

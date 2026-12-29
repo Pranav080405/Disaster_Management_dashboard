@@ -82,6 +82,7 @@ import okhttp3.Request
 import org.json.JSONObject
 import java.net.InetAddress
 import java.net.UnknownHostException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 private val BgPrimary = Color(0xFF0D1117)
@@ -99,6 +100,9 @@ data class FrameEntry(
     val frameName: String,
     val detections: Int,
     val maxConf: Double,
+    val lat: Double? = null,
+    val lon: Double? = null,
+    val alt: Double? = null,
     val imageB64: String,
     val timestamp: String
 )
@@ -774,24 +778,28 @@ private fun ControlsPanel(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // Drone Telemetry Placeholder Bar (Latitude, Longitude, Altitude)
+        // Drone Telemetry Bar (Latitude, Longitude, Altitude — shown only when available)
+        val latText = currentFrame?.lat?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
+        val lonText = currentFrame?.lon?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
+        val altText = currentFrame?.alt?.let { String.format(Locale.US, "%.1fm", it) }.orEmpty()
+
         if (compactSidebar) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-                TelemetryPlaceholderBox(label = "Lat", modifier = Modifier.fillMaxWidth())
-                TelemetryPlaceholderBox(label = "Lon", modifier = Modifier.fillMaxWidth())
-                TelemetryPlaceholderBox(label = "Alt", modifier = Modifier.fillMaxWidth())
+                TelemetryPlaceholderBox(label = "Lat", value = latText, modifier = Modifier.fillMaxWidth())
+                TelemetryPlaceholderBox(label = "Lon", value = lonText, modifier = Modifier.fillMaxWidth())
+                TelemetryPlaceholderBox(label = "Alt", value = altText, modifier = Modifier.fillMaxWidth())
             }
         } else {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                TelemetryPlaceholderBox(label = "Lat", modifier = Modifier.weight(1f))
-                TelemetryPlaceholderBox(label = "Lon", modifier = Modifier.weight(1f))
-                TelemetryPlaceholderBox(label = "Alt", modifier = Modifier.weight(1f))
+                TelemetryPlaceholderBox(label = "Lat", value = latText, modifier = Modifier.weight(1f))
+                TelemetryPlaceholderBox(label = "Lon", value = lonText, modifier = Modifier.weight(1f))
+                TelemetryPlaceholderBox(label = "Alt", value = altText, modifier = Modifier.weight(1f))
             }
         }
     }
@@ -850,7 +858,11 @@ fun ZoomableFrameImage(imageB64: String, contentDescription: String) {
 }
 
 @Composable
-fun TelemetryPlaceholderBox(label: String, modifier: Modifier = Modifier) {
+fun TelemetryPlaceholderBox(
+    label: String,
+    value: String = "",
+    modifier: Modifier = Modifier
+) {
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
@@ -860,10 +872,12 @@ fun TelemetryPlaceholderBox(label: String, modifier: Modifier = Modifier) {
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = "$label:",
-            color = TextMuted,
+            text = if (value.isNotEmpty()) "$label: $value" else "$label:",
+            color = if (value.isNotEmpty()) TextPrimary else TextMuted,
             fontSize = 12.sp,
-            fontWeight = FontWeight.Medium
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -1061,6 +1075,9 @@ private fun fetchLatestFrames(
                                 frameName = item.optString("frame_name", "frame_${frameNum.toString().padStart(4, '0')}.jpg"),
                                 detections = item.optInt("detections", 0),
                                 maxConf = item.optDouble("max_conf", 0.0),
+                                lat = item.optNullableDouble("lat"),
+                                lon = item.optNullableDouble("lon"),
+                                alt = item.optNullableDouble("alt"),
                                 imageB64 = b64,
                                 timestamp = item.optString("timestamp", "")
                             )
@@ -1080,4 +1097,10 @@ private fun fetchLatestFrames(
     } catch (e: Exception) {
         EdgeFetchResult.TunnelError("Tunnel unreachable (${e.message ?: e.javaClass.simpleName}) — refreshing pointer...")
     }
+}
+
+private fun JSONObject.optNullableDouble(key: String): Double? {
+    if (!has(key) || isNull(key)) return null
+    val value = optDouble(key, Double.NaN)
+    return if (value.isNaN()) null else value
 }
