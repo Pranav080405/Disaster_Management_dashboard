@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import cv2
+import numpy as np
 import requests
 import torch
 import uvicorn
@@ -36,19 +37,63 @@ API_SECRET = "CHANGE_ME_STRONG_SECRET"
 # --- 3. Paths & Runtime Config ---
 PORT = 8000
 KEEP_SERVER_AFTER_DONE = True
-SIMULATE_REALTIME = True     # Pace video reading to wall-clock time as if recorded live
+SIMULATE_REALTIME = True     # Pace video/image feed to wall-clock time as if recorded live
 INFER_INTERVAL_S = 1.0       # Sample & run YOLO inference at 1 FPS
+OUTPUT_SIZE = (640, 640)     # Resize annotated images to 640x640 to conserve 1GB ngrok bandwidth
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-input_dir = Path("/content/drive/MyDrive/kerala_flood_dataset")
-video_path = input_dir / "kerala.mp4"
-base_output_dir = Path("/content/drive/MyDrive/kerala_datatset_output_folder")
+input_dir = Path("/content/drive/MyDrive/parrot_images_full")
+if not input_dir.exists() and Path("/content/drive/MyDrive/parrot_images").exists():
+    input_dir = Path("/content/drive/MyDrive/parrot_images")
+
+base_output_dir = Path("/content/drive/MyDrive/parrot_images_output_folder")
 run_timestamp = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
 run_dir = base_output_dir / f"run_{run_timestamp}"
 run_dir.mkdir(parents=True, exist_ok=True)
 
-assert video_path.exists(), f"Video file not found: {video_path}"
+VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".m4v", ".ts", ".webm"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def discover_input_source(folder: Path) -> tuple[str, Path | list[Path]]:
+    """Return ('video', video_path) if a video exists, else ('images', rgb_image_paths)."""
+    assert folder.exists() and folder.is_dir(), f"Input directory not found: {folder}"
+    files = sorted(
+        (p for p in folder.iterdir() if p.is_file()),
+        key=lambda p: p.name.lower(),
+    )
+
+    videos = [p for p in files if p.suffix.lower() in VIDEO_EXTENSIONS]
+    if videos:
+        preferred = [p for p in videos if p.name.lower() == "kerala.mp4"]
+        return "video", (preferred[0] if preferred else videos[0])
+
+    # No video found: fall back to RGB images (skipping video-to-frame extraction).
+    # Prefer *_RGB.* files (e.g. Parrot Sequoia *_RGB.JPG) so multispectral bands are ignored.
+    rgb_tagged = [
+        p for p in files
+        if p.suffix.lower() in IMAGE_EXTENSIONS
+        and ("_rgb" in p.stem.lower() or p.stem.lower().endswith("rgb"))
+    ]
+    if rgb_tagged:
+        return "images", rgb_tagged
+
+    standard_images = [p for p in files if p.suffix.lower() in IMAGE_EXTENSIONS]
+    if standard_images:
+        return "images", standard_images
+
+    raise FileNotFoundError(f"No video or RGB images found in: {folder}")
+
+
+source_kind, source_target = discover_input_source(input_dir)
+if source_kind == "video":
+    print(f"[source] Found video: {source_target}", flush=True)
+else:
+    print(
+        f"[source] No video found in {input_dir}; using {len(source_target)} RGB images directly",
+        flush=True,
+    )
 
 # --- 4. In-Memory Ring Buffer & FastAPI Server (Zero Cloud Frame Storage) ---
 frame_buffer: deque[dict] = deque(maxlen=60)
@@ -61,7 +106,10 @@ run_state = {
     "total_detections": 0,
 }
 
-api_app = FastAPI(title="EVADE — Edge Video Analytics for Disasters & Emergencies")
+api_app = FastAPI(
+    title="REACH — Real-time Edge Analytics for Crisis Help",
+    description="Live UAV Video Intelligence for Disaster Response",
+)
 
 
 @api_app.get("/api/latest")
@@ -265,6 +313,53 @@ class LiveDroneStream:
         self._thread.join(timeout=2.0)
 
 
+class LiveImageStream:
+    """Streams pre-extracted RGB images sequentially without video-to-frame extraction."""
+
+    def __init__(self, image_paths: list[Path], interval_s: float = 1.0):
+        self.image_paths = image_paths
+        self.interval_s = interval_s
+        self.total_frames = len(image_paths)
+        self._index = 0
+
+    def start(self):
+        return self
+
+    def grab_latest(self, last_seq: int):
+        while self._index < len(self.image_paths):
+            img_path = self.image_paths[self._index]
+            seq = self._index + 1
+            pos_sec = self._index * self.interval_s
+            self._index += 1
+            frame = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+            if frame is None:
+                print(f"[warn] Skipping unreadable RGB image: {img_path.name}", flush=True)
+                continue
+            return frame, pos_sec, seq, (self._index >= len(self.image_paths))
+        return None, (self._index * self.interval_s), last_seq, True
+
+    def stop(self):
+        pass
+
+
+def resize_with_letterbox(frame, target_size: tuple[int, int] = (640, 640)):
+    """Resize frame to target_size (w, h) preserving aspect ratio with #010409 padding."""
+    target_w, target_h = target_size
+    h, w = frame.shape[:2]
+    scale = min(target_w / w, target_h / h)
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    resized = cv2.resize(frame, (new_w, new_h), interpolation=interp)
+
+    canvas = np.full((target_h, target_w, 3), (9, 4, 1), dtype=resized.dtype)
+    pad_x = (target_w - new_w) // 2
+    pad_y = (target_h - new_h) // 2
+    canvas[pad_y:pad_y + new_h, pad_x:pad_x + new_w] = resized
+    return canvas, scale, pad_x, pad_y
+
+
 # --- 7. Start FastAPI + ngrok Tunnel + Publish URL to KV ---
 start_api_server()
 tunnel_url = start_ngrok_tunnel()
@@ -285,12 +380,22 @@ human_class_ids = [
 device = 0 if torch.cuda.is_available() else "cpu"
 print("Using device:", device, flush=True)
 
-stream = LiveDroneStream(video_path, simulate_realtime=SIMULATE_REALTIME).start()
-print(
-    f"[live] source={video_path.name} fps={stream.fps:.2f} duration={stream.duration_s:.1f}s "
-    f"realtime={SIMULATE_REALTIME} infer_every={INFER_INTERVAL_S}s",
-    flush=True,
-)
+if source_kind == "video":
+    stream = LiveDroneStream(source_target, simulate_realtime=SIMULATE_REALTIME).start()
+    print(
+        f"[live] mode=video source={source_target.name} fps={stream.fps:.2f} "
+        f"duration={stream.duration_s:.1f}s realtime={SIMULATE_REALTIME} "
+        f"infer_every={INFER_INTERVAL_S}s output_size={OUTPUT_SIZE[0]}x{OUTPUT_SIZE[1]}",
+        flush=True,
+    )
+else:
+    stream = LiveImageStream(source_target, interval_s=INFER_INTERVAL_S).start()
+    print(
+        f"[live] mode=images folder={input_dir.name} count={stream.total_frames} "
+        f"realtime={SIMULATE_REALTIME} infer_every={INFER_INTERVAL_S}s "
+        f"output_size={OUTPUT_SIZE[0]}x{OUTPUT_SIZE[1]}",
+        flush=True,
+    )
 
 csv_rows = []
 latency_rows = []
@@ -302,10 +407,11 @@ next_tick_wall = wall_start
 
 try:
     while True:
-        now = time.perf_counter()
-        if now < next_tick_wall:
-            time.sleep(min(0.05, next_tick_wall - now))
-            continue
+        if SIMULATE_REALTIME:
+            now = time.perf_counter()
+            if now < next_tick_wall:
+                time.sleep(min(0.05, next_tick_wall - now))
+                continue
 
         frame, pos_sec, seq, ended = stream.grab_latest(last_seq)
         if frame is None:
@@ -337,7 +443,8 @@ try:
         infer_ms = (time.perf_counter() - t0) * 1000.0
 
         t0 = time.perf_counter()
-        img = frame
+        img, scale_xy, pad_x, pad_y = resize_with_letterbox(frame, OUTPUT_SIZE)
+        out_w, out_h = OUTPUT_SIZE
         boxes = res.boxes
         n_det = 0 if boxes is None else len(boxes)
         max_conf = 0.0
@@ -348,16 +455,19 @@ try:
             max_conf = float(confs.max())
 
             for (x1, y1, x2, y2), c in zip(xyxy, confs):
-                x1, y1, x2, y2 = map(int, (x1, y1, x2, y2))
-                cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 1)
+                rx1 = max(0, min(out_w - 1, int(round(x1 * scale_xy + pad_x))))
+                ry1 = max(0, min(out_h - 1, int(round(y1 * scale_xy + pad_y))))
+                rx2 = max(0, min(out_w - 1, int(round(x2 * scale_xy + pad_x))))
+                ry2 = max(0, min(out_h - 1, int(round(y2 * scale_xy + pad_y))))
+                cv2.rectangle(img, (rx1, ry1), (rx2, ry2), (0, 255, 0), 1)
 
                 tag = "P"
                 font = cv2.FONT_HERSHEY_SIMPLEX
                 scale = 0.35
                 thick = 1
                 (tw, th), _ = cv2.getTextSize(tag, font, scale, thick)
-                ty = y1 - 2 if y1 - th - 4 >= 0 else min(img.shape[0] - 2, y1 + th + 2)
-                tx = max(0, min(x1, img.shape[1] - tw - 2))
+                ty = ry1 - 2 if ry1 - th - 4 >= 0 else min(out_h - 2, ry1 + th + 2)
+                tx = max(0, min(rx1, out_w - tw - 2))
 
                 cv2.putText(img, tag, (tx, ty), font, scale, (0, 0, 0), thick + 1, cv2.LINE_AA)
                 cv2.putText(img, tag, (tx, ty), font, scale, (0, 255, 0), thick, cv2.LINE_AA)

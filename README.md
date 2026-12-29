@@ -1,6 +1,8 @@
-# Disaster Management Dashboard (Zero-Cloud-Storage Live Stream)
+# REACH — Real-time Edge Analytics for Crisis Help
 
-A real-time aerial human-detection system for disaster response with **zero cloud frame storage**. Sensitive annotated frames stay strictly in Colab's local memory (`deque(maxlen=60)`) and Google Drive, streamed directly to the Android app over an authenticated **ngrok HTTPS tunnel**. **Cloudflare Workers KV** is used solely for tunnel URL discovery.
+**Live UAV Video Intelligence for Disaster Response**
+
+A real-time aerial human-detection system for disaster response with **zero cloud frame storage**. Sensitive annotated frames stay strictly in Colab's local memory (`deque(maxlen=60)`) and Google Drive, resized to `640×640` and streamed directly to the Android app over an authenticated **ngrok HTTPS tunnel**. **Cloudflare Workers KV** is used solely for tunnel URL discovery.
 
 ---
 
@@ -9,8 +11,9 @@ A real-time aerial human-detection system for disaster response with **zero clou
 ```text
 ┌────────────────────────────────────┐
 │ Google Colab (Edge Pipeline)       │
-│ • LiveDroneStream (real-time FPS)  │
+│ • Video stream OR RGB image folder │
 │ • YOLO11n @ 1 FPS (human classes)  │
+│ • 640×640 letterbox + overlay      │
 │ • In-memory deque(maxlen=60)       │
 │ • FastAPI /api/latest?since=<int>  │
 │ • ngrok HTTPS Tunnel               │
@@ -75,7 +78,7 @@ Disaster_Management_dashboard/
 ### 3. Install the Android APK
 1. Open the **Actions** tab in this GitHub repository and download **`disaster-management-apk`** from the latest **Build Android APK** run.
 2. Unzip and install `app-debug.apk` on your Android phone.
-3. Open **Disaster Management**, tap **Config**, and enter:
+3. Open **REACH**, tap **Config**, and enter:
    * **Worker Pointer URL:** Your permanent `*.workers.dev` URL
    * **API Secret:** The same `API_SECRET` string you set in Colab
 

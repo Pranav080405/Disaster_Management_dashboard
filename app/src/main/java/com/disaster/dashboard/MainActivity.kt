@@ -1,6 +1,8 @@
 package com.disaster.dashboard
 
+import android.app.Application
 import android.content.Context
+import android.content.res.Configuration
 import android.os.Bundle
 import android.util.Base64
 import androidx.activity.ComponentActivity
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,7 +27,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -37,13 +42,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,17 +55,26 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -119,10 +131,205 @@ private sealed class EdgeFetchResult {
     data class TunnelError(val message: String) : EdgeFetchResult()
 }
 
+class DashboardViewModel(application: Application) : AndroidViewModel(application) {
+    private val prefs = application.getSharedPreferences("disaster_prefs", Context.MODE_PRIVATE)
+
+    var workerPointerUrl by mutableStateOf(prefs.getString("worker_pointer_url", "") ?: "")
+        private set
+    var apiSecret by mutableStateOf(prefs.getString("api_secret", "") ?: "")
+        private set
+    var showConfigDialog by mutableStateOf(workerPointerUrl.isBlank() || apiSecret.isBlank())
+
+    var liveState by mutableStateOf(LiveState())
+        private set
+    var autoFollowLive by mutableStateOf(true)
+        private set
+    var selectedIndex by mutableIntStateOf(0)
+        private set
+    var isFullscreenViewer by mutableStateOf(false)
+        private set
+
+    private val httpClient = OkHttpClient.Builder()
+        .dns(ResilientDns())
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    private var pollJob: Job? = null
+    private var playbackJob: Job? = null
+
+    init {
+        startPolling()
+        startPlaybackLoop()
+    }
+
+    fun saveConfig(newUrl: String, newSecret: String) {
+        val cleanedUrl = newUrl.trim().trimEnd('/')
+        val cleanedSecret = newSecret.trim()
+        val changed = cleanedUrl != workerPointerUrl || cleanedSecret != apiSecret
+        workerPointerUrl = cleanedUrl
+        apiSecret = cleanedSecret
+        prefs.edit()
+            .putString("worker_pointer_url", cleanedUrl)
+            .putString("api_secret", cleanedSecret)
+            .apply()
+        showConfigDialog = false
+        if (changed) {
+            startPolling()
+        }
+    }
+
+    fun prevFrame() {
+        if (!autoFollowLive && selectedIndex > 0) {
+            selectedIndex -= 1
+        }
+    }
+
+    fun nextFrame() {
+        val lastIdx = liveState.frames.lastIndex
+        if (!autoFollowLive && lastIdx >= 0 && selectedIndex < lastIdx) {
+            selectedIndex += 1
+        }
+    }
+
+    fun toggleAutoFollow() {
+        autoFollowLive = !autoFollowLive
+    }
+
+    fun toggleFullscreenViewer() {
+        isFullscreenViewer = !isFullscreenViewer
+    }
+
+    private fun startPlaybackLoop() {
+        playbackJob?.cancel()
+        playbackJob = viewModelScope.launch {
+            while (true) {
+                delay(3000)
+                if (autoFollowLive) {
+                    val count = liveState.frames.size
+                    if (count > 0 && selectedIndex < count - 1) {
+                        selectedIndex += 1
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startPolling() {
+        pollJob?.cancel()
+        pollJob = viewModelScope.launch {
+            val pointerUrl = workerPointerUrl.trim().trimEnd('/')
+            val secret = apiSecret.trim()
+            if (pointerUrl.isEmpty() || secret.isEmpty()) {
+                liveState = LiveState(error = "Tap 'Config' to enter Worker URL and API Secret")
+                return@launch
+            }
+
+            var activeTunnelUrl = ""
+            var currentRunName = ""
+            var lastFrameNum = 0
+            val cachedFrames = mutableListOf<FrameEntry>()
+
+            while (true) {
+                if (activeTunnelUrl.isEmpty()) {
+                    val pointer = withContext(Dispatchers.IO) {
+                        fetchTunnelPointer(httpClient, pointerUrl)
+                    }
+                    if (pointer.error != null) {
+                        liveState = liveState.copy(error = pointer.error)
+                        delay(2000)
+                        continue
+                    }
+                    if (pointer.tunnelUrl.isEmpty()) {
+                        liveState = liveState.copy(
+                            status = pointer.status,
+                            error = "Edge server is ${pointer.status}. Waiting for Colab tunnel..."
+                        )
+                        delay(2500)
+                        continue
+                    }
+                    activeTunnelUrl = pointer.tunnelUrl
+                }
+
+                val result = withContext(Dispatchers.IO) {
+                    fetchLatestFrames(httpClient, activeTunnelUrl, lastFrameNum, secret)
+                }
+
+                when (result) {
+                    is EdgeFetchResult.Success -> {
+                        if (result.runName.isNotEmpty() && result.runName != currentRunName) {
+                            val hadPrevious = currentRunName.isNotEmpty()
+                            currentRunName = result.runName
+                            cachedFrames.clear()
+                            selectedIndex = 0
+                            if (hadPrevious && lastFrameNum > 0) {
+                                lastFrameNum = 0
+                                val fullReset = withContext(Dispatchers.IO) {
+                                    fetchLatestFrames(httpClient, activeTunnelUrl, 0, secret)
+                                }
+                                if (fullReset is EdgeFetchResult.Success) {
+                                    cachedFrames.addAll(fullReset.newFrames)
+                                    lastFrameNum = cachedFrames.maxOfOrNull { it.frameNum } ?: 0
+                                    liveState = LiveState(
+                                        runName = fullReset.runName,
+                                        status = fullReset.status,
+                                        totalDetections = fullReset.totalDetections,
+                                        processed = fullReset.processed,
+                                        frames = cachedFrames.toList(),
+                                        error = null
+                                    )
+                                    delay(1500)
+                                    continue
+                                }
+                            }
+                        }
+
+                        if (result.newFrames.isNotEmpty()) {
+                            cachedFrames.addAll(result.newFrames)
+                            lastFrameNum = cachedFrames.maxOfOrNull { it.frameNum } ?: lastFrameNum
+                        }
+
+                        if (cachedFrames.isEmpty()) {
+                            selectedIndex = 0
+                        } else if (selectedIndex > cachedFrames.lastIndex) {
+                            selectedIndex = cachedFrames.lastIndex
+                        }
+
+                        liveState = LiveState(
+                            runName = result.runName,
+                            status = result.status,
+                            totalDetections = result.totalDetections,
+                            processed = result.processed,
+                            frames = cachedFrames.toList(),
+                            error = null
+                        )
+                    }
+
+                    is EdgeFetchResult.AuthError -> {
+                        liveState = liveState.copy(error = result.message)
+                        delay(3000)
+                        continue
+                    }
+
+                    is EdgeFetchResult.TunnelError -> {
+                        activeTunnelUrl = ""
+                        liveState = liveState.copy(error = result.message)
+                        delay(2000)
+                        continue
+                    }
+                }
+
+                delay(1500)
+            }
+        }
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val viewModel = ViewModelProvider(this)[DashboardViewModel::class.java]
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -136,7 +343,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = BgPrimary
                 ) {
-                    DashboardScreen()
+                    DashboardScreen(viewModel)
                 }
             }
         }
@@ -144,152 +351,18 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun DashboardScreen() {
-    val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences("disaster_prefs", Context.MODE_PRIVATE) }
-    var workerPointerUrl by remember {
-        mutableStateOf(prefs.getString("worker_pointer_url", "") ?: "")
-    }
-    var apiSecret by remember {
-        mutableStateOf(prefs.getString("api_secret", "") ?: "")
-    }
-    var showConfigDialog by remember {
-        mutableStateOf(workerPointerUrl.isBlank() || apiSecret.isBlank())
-    }
-
-    var liveState by remember { mutableStateOf(LiveState()) }
-    var autoFollowLive by remember { mutableStateOf(true) }
-    var selectedIndex by remember { mutableIntStateOf(0) }
-
-    val httpClient = remember {
-        OkHttpClient.Builder()
-            .dns(ResilientDns())
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .build()
-    }
-
-    LaunchedEffect(workerPointerUrl, apiSecret) {
-        val pointerUrl = workerPointerUrl.trim().trimEnd('/')
-        val secret = apiSecret.trim()
-        if (pointerUrl.isEmpty() || secret.isEmpty()) {
-            liveState = LiveState(error = "Tap 'Config' to enter Worker URL and API Secret")
-            return@LaunchedEffect
-        }
-
-        var activeTunnelUrl = ""
-        var currentRunName = ""
-        var lastFrameNum = 0
-        val cachedFrames = mutableListOf<FrameEntry>()
-
-        while (true) {
-            if (activeTunnelUrl.isEmpty()) {
-                val pointer = withContext(Dispatchers.IO) {
-                    fetchTunnelPointer(httpClient, pointerUrl)
-                }
-                if (pointer.error != null) {
-                    liveState = liveState.copy(error = pointer.error)
-                    delay(2000)
-                    continue
-                }
-                if (pointer.tunnelUrl.isEmpty()) {
-                    liveState = liveState.copy(
-                        status = pointer.status,
-                        error = "Edge server is ${pointer.status}. Waiting for Colab tunnel..."
-                    )
-                    delay(2500)
-                    continue
-                }
-                activeTunnelUrl = pointer.tunnelUrl
-            }
-
-            val result = withContext(Dispatchers.IO) {
-                fetchLatestFrames(httpClient, activeTunnelUrl, lastFrameNum, secret)
-            }
-
-            when (result) {
-                is EdgeFetchResult.Success -> {
-                    if (result.runName.isNotEmpty() && result.runName != currentRunName) {
-                        val hadPrevious = currentRunName.isNotEmpty()
-                        currentRunName = result.runName
-                        cachedFrames.clear()
-                        if (hadPrevious && lastFrameNum > 0) {
-                            lastFrameNum = 0
-                            val fullReset = withContext(Dispatchers.IO) {
-                                fetchLatestFrames(httpClient, activeTunnelUrl, 0, secret)
-                            }
-                            if (fullReset is EdgeFetchResult.Success) {
-                                cachedFrames.addAll(fullReset.newFrames)
-                                lastFrameNum = cachedFrames.maxOfOrNull { it.frameNum } ?: 0
-                                liveState = LiveState(
-                                    runName = fullReset.runName,
-                                    status = fullReset.status,
-                                    totalDetections = fullReset.totalDetections,
-                                    processed = fullReset.processed,
-                                    frames = cachedFrames.toList(),
-                                    error = null
-                                )
-                                delay(1500)
-                                continue
-                            }
-                        }
-                    }
-
-                    if (result.newFrames.isNotEmpty()) {
-                        cachedFrames.addAll(result.newFrames)
-                        lastFrameNum = cachedFrames.maxOfOrNull { it.frameNum } ?: lastFrameNum
-                    }
-
-                    liveState = LiveState(
-                        runName = result.runName,
-                        status = result.status,
-                        totalDetections = result.totalDetections,
-                        processed = result.processed,
-                        frames = cachedFrames.toList(),
-                        error = null
-                    )
-                }
-
-                is EdgeFetchResult.AuthError -> {
-                    liveState = liveState.copy(error = result.message)
-                    delay(3000)
-                    continue
-                }
-
-                is EdgeFetchResult.TunnelError -> {
-                    activeTunnelUrl = ""
-                    liveState = liveState.copy(error = result.message)
-                    delay(2000)
-                    continue
-                }
-            }
-
-            delay(1500)
-        }
-    }
-
+fun DashboardScreen(viewModel: DashboardViewModel) {
+    val liveState = viewModel.liveState
+    val autoFollowLive = viewModel.autoFollowLive
+    val isFullscreen = viewModel.isFullscreenViewer
     val visibleFrames = liveState.frames
-    val latestFrameCount by rememberUpdatedState(visibleFrames.size)
-
-    LaunchedEffect(visibleFrames.size) {
-        if (visibleFrames.isEmpty()) {
-            selectedIndex = 0
-        } else if (selectedIndex > visibleFrames.lastIndex) {
-            selectedIndex = visibleFrames.lastIndex
-        }
+    val selectedIndex = if (visibleFrames.isEmpty()) {
+        0
+    } else {
+        viewModel.selectedIndex.coerceIn(0, visibleFrames.lastIndex)
     }
-
-    LaunchedEffect(autoFollowLive) {
-        if (!autoFollowLive) return@LaunchedEffect
-        while (true) {
-            delay(3000)
-            if (latestFrameCount > 0 && selectedIndex < latestFrameCount - 1) {
-                selectedIndex += 1
-            }
-        }
-    }
-
     val currentFrame = visibleFrames.getOrNull(selectedIndex)
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     Column(
         modifier = Modifier
@@ -297,43 +370,176 @@ fun DashboardScreen() {
             .background(BgPrimary)
             .safeDrawingPadding()
     ) {
-        // Header
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(BgHeader)
-                .border(1.dp, BorderColor)
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+        if (isLandscape) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                ViewerPanel(
+                    currentFrame = currentFrame,
+                    errorText = liveState.error,
+                    isFullscreen = isFullscreen,
+                    onToggleFullscreen = viewModel::toggleFullscreenViewer,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .padding(if (isFullscreen) 2.dp else 4.dp)
+                )
+
+                if (!isFullscreen) {
+                    Column(
+                        modifier = Modifier
+                            .width(210.dp)
+                            .fillMaxHeight()
+                            .background(BgHeader)
+                            .border(1.dp, BorderColor)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        DashboardHeader(
+                            runName = liveState.runName,
+                            status = liveState.status,
+                            compact = true,
+                            onOpenConfig = { viewModel.showConfigDialog = true }
+                        )
+
+                        ControlsPanel(
+                            currentFrame = currentFrame,
+                            selectedIndex = selectedIndex,
+                            totalFrames = visibleFrames.size,
+                            processed = liveState.processed,
+                            totalDetections = liveState.totalDetections,
+                            autoFollowLive = autoFollowLive,
+                            onPrev = viewModel::prevFrame,
+                            onNext = viewModel::nextFrame,
+                            onToggleAutoFollow = viewModel::toggleAutoFollow,
+                            compactSidebar = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+            }
+        } else {
+            if (!isFullscreen) {
+                DashboardHeader(
+                    runName = liveState.runName,
+                    status = liveState.status,
+                    compact = false,
+                    onOpenConfig = { viewModel.showConfigDialog = true }
+                )
+            }
+
+            ViewerPanel(
+                currentFrame = currentFrame,
+                errorText = liveState.error,
+                isFullscreen = isFullscreen,
+                onToggleFullscreen = viewModel::toggleFullscreenViewer,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(if (isFullscreen) 4.dp else 6.dp)
+            )
+
+            if (!isFullscreen) {
+                ControlsPanel(
+                    currentFrame = currentFrame,
+                    selectedIndex = selectedIndex,
+                    totalFrames = visibleFrames.size,
+                    processed = liveState.processed,
+                    totalDetections = liveState.totalDetections,
+                    autoFollowLive = autoFollowLive,
+                    onPrev = viewModel::prevFrame,
+                    onNext = viewModel::nextFrame,
+                    onToggleAutoFollow = viewModel::toggleAutoFollow,
+                    compactSidebar = false,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(BgHeader)
+                        .border(1.dp, BorderColor)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+        }
+    }
+
+    if (viewModel.showConfigDialog) {
+        TunnelConfigDialog(
+            initialWorkerUrl = viewModel.workerPointerUrl,
+            initialSecret = viewModel.apiSecret,
+            onDismiss = { viewModel.showConfigDialog = false },
+            onSave = viewModel::saveConfig
+        )
+    }
+}
+
+@Composable
+private fun DashboardHeader(
+    runName: String,
+    status: String,
+    compact: Boolean,
+    onOpenConfig: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(BgHeader)
+            .border(1.dp, BorderColor)
+            .padding(
+                horizontal = if (compact) 10.dp else 12.dp,
+                vertical = if (compact) 6.dp else 8.dp
+            )
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                modifier = Modifier.weight(1f)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.evade_logo),
-                        contentDescription = "EVADE Logo",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                Image(
+                    painter = painterResource(id = R.drawable.evade_logo),
+                    contentDescription = "REACH Logo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(if (compact) 28.dp else 38.dp)
+                        .clip(RoundedCornerShape(if (compact) 6.dp else 8.dp))
+                )
+                Spacer(modifier = Modifier.width(if (compact) 8.dp else 10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(
+                                SpanStyle(
+                                    color = TextPrimary,
+                                    fontSize = if (compact) 15.sp else 17.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            ) {
+                                append("REACH")
+                            }
+                            if (!compact) {
+                                withStyle(
+                                    SpanStyle(
+                                        color = Color(0xFFBAE6FD),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                ) {
+                                    append(" — Real-time Edge Analytics for Crisis Help")
+                                }
+                            }
+                        },
+                        lineHeight = if (compact) 16.sp else 18.sp,
+                        maxLines = if (compact) 1 else 2,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
+                    if (!compact) {
                         Text(
-                            text = "EVADE",
-                            color = TextPrimary,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            lineHeight = 19.sp,
-                            maxLines = 1
-                        )
-                        Text(
-                            text = "Edge Video Analytics for Disasters & Emergencies",
+                            text = "Live UAV Video Intelligence for Disaster Response",
                             color = Color(0xFF7DD3FC),
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Medium,
@@ -343,83 +549,189 @@ fun DashboardScreen() {
                         )
                     }
                 }
+            }
 
-                Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+
+            OutlinedButton(
+                onClick = onOpenConfig,
+                shape = RoundedCornerShape(6.dp),
+                contentPadding = PaddingValues(
+                    horizontal = if (compact) 8.dp else 10.dp,
+                    vertical = 2.dp
+                ),
+                modifier = Modifier.height(if (compact) 28.dp else 32.dp)
+            ) {
+                Text("Config", fontSize = if (compact) 11.sp else 12.sp, color = TextPrimary)
+            }
+        }
+
+        if (compact) {
+            Spacer(modifier = Modifier.height(3.dp))
+            Text(
+                text = "Real-time Edge Analytics for Crisis Help",
+                color = Color(0xFFBAE6FD),
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Medium,
+                lineHeight = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "Live UAV Video Intelligence for Disaster Response",
+                color = Color(0xFF7DD3FC),
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Medium,
+                lineHeight = 11.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Spacer(modifier = Modifier.height(if (compact) 3.dp else 4.dp))
+
+        val sub = buildString {
+            if (runName.isNotEmpty()) append(runName) else append("No active run")
+            if (status.isNotEmpty()) append(" • $status")
+        }
+        Text(
+            text = sub,
+            color = TextMuted,
+            fontSize = if (compact) 10.sp else 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun ViewerPanel(
+    currentFrame: FrameEntry?,
+    errorText: String?,
+    isFullscreen: Boolean,
+    onToggleFullscreen: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF010409))
+            .border(1.dp, BorderColor, RoundedCornerShape(10.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        if (currentFrame != null && currentFrame.imageB64.isNotEmpty()) {
+            ZoomableFrameImage(
+                imageB64 = currentFrame.imageB64,
+                contentDescription = currentFrame.frameName
+            )
+        } else {
+            Text(
+                text = errorText ?: "Waiting for frames from Colab...",
+                color = TextMuted,
+                fontSize = 14.sp,
+                modifier = Modifier.padding(24.dp)
+            )
+        }
+
+        OutlinedButton(
+            onClick = onToggleFullscreen,
+            shape = RoundedCornerShape(6.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = BgHeader.copy(alpha = 0.85f),
+                contentColor = TextPrimary
+            ),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(8.dp)
+                .height(28.dp)
+        ) {
+            Text(
+                text = if (isFullscreen) "Show Panel" else "Expand",
+                fontSize = 11.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun ControlsPanel(
+    currentFrame: FrameEntry?,
+    selectedIndex: Int,
+    totalFrames: Int,
+    processed: Int,
+    totalDetections: Int,
+    autoFollowLive: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    onToggleAutoFollow: () -> Unit,
+    compactSidebar: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier) {
+        val caption = if (currentFrame != null) {
+            "frame ${selectedIndex + 1}/$totalFrames  |  max_conf: ${"%.2f".format(currentFrame.maxConf)}"
+        } else {
+            "Processed: $processed  |  Total detections: $totalDetections"
+        }
+        Text(
+            text = caption,
+            color = TextPrimary,
+            fontSize = if (compactSidebar) 12.sp else 13.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        if (compactSidebar) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onPrev,
+                    enabled = !autoFollowLive && totalFrames > 0 && selectedIndex > 0,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                ) {
+                    Text("Prev", fontSize = 12.sp)
+                }
 
                 OutlinedButton(
-                    onClick = { showConfigDialog = true },
-                    shape = RoundedCornerShape(6.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.height(32.dp)
+                    onClick = onNext,
+                    enabled = !autoFollowLive && totalFrames > 0 && selectedIndex < totalFrames - 1,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
                 ) {
-                    Text("Config", fontSize = 12.sp, color = TextPrimary)
+                    Text("Next", fontSize = 12.sp)
                 }
             }
 
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
-            val sub = buildString {
-                if (liveState.runName.isNotEmpty()) append(liveState.runName) else append("No active run")
-                if (liveState.status.isNotEmpty()) append(" • ${liveState.status}")
-            }
-            Text(
-                text = sub,
-                color = TextMuted,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-
-        // Main Image Viewer
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(12.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Color(0xFF010409))
-                .border(1.dp, BorderColor, RoundedCornerShape(10.dp)),
-            contentAlignment = Alignment.Center
-        ) {
-            if (currentFrame != null && currentFrame.imageB64.isNotEmpty()) {
-                ZoomableFrameImage(
-                    imageB64 = currentFrame.imageB64,
-                    contentDescription = currentFrame.frameName
-                )
-            } else {
+            Button(
+                onClick = onToggleAutoFollow,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (autoFollowLive) Color(0xFF0EA5E9) else Color(0xFF10B981)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(36.dp)
+            ) {
                 Text(
-                    text = liveState.error ?: "Waiting for frames from Colab...",
-                    color = TextMuted,
-                    fontSize = 14.sp,
-                    modifier = Modifier.padding(24.dp)
+                    text = if (autoFollowLive) "Pause" else "Resume",
+                    fontSize = 12.sp,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
                 )
             }
-        }
-
-        // Caption & Controls
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(BgHeader)
-                .border(1.dp, BorderColor)
-                .padding(horizontal = 14.dp, vertical = 10.dp)
-        ) {
-            val caption = if (currentFrame != null) {
-                "frame ${selectedIndex + 1}/${visibleFrames.size}  |  max_conf: ${"%.2f".format(currentFrame.maxConf)}"
-            } else {
-                "Processed: ${liveState.processed}  |  Total detections: ${liveState.totalDetections}"
-            }
-            Text(
-                text = caption,
-                color = TextPrimary,
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
+        } else {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -427,32 +739,25 @@ fun DashboardScreen() {
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
-                        onClick = {
-                            if (visibleFrames.isNotEmpty() && selectedIndex > 0) {
-                                selectedIndex -= 1
-                            }
-                        },
-                        enabled = !autoFollowLive && visibleFrames.isNotEmpty() && selectedIndex > 0
+                        onClick = onPrev,
+                        enabled = !autoFollowLive && totalFrames > 0 && selectedIndex > 0,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
                         Text("Prev", fontSize = 12.sp)
                     }
 
                     OutlinedButton(
-                        onClick = {
-                            if (visibleFrames.isNotEmpty() && selectedIndex < visibleFrames.lastIndex) {
-                                selectedIndex += 1
-                            }
-                        },
-                        enabled = !autoFollowLive && visibleFrames.isNotEmpty() && selectedIndex < visibleFrames.lastIndex
+                        onClick = onNext,
+                        enabled = !autoFollowLive && totalFrames > 0 && selectedIndex < totalFrames - 1,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
                         Text("Next", fontSize = 12.sp)
                     }
                 }
 
                 Button(
-                    onClick = {
-                        autoFollowLive = !autoFollowLive
-                    },
+                    onClick = onToggleAutoFollow,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (autoFollowLive) Color(0xFF0EA5E9) else Color(0xFF10B981)
                     )
@@ -465,10 +770,21 @@ fun DashboardScreen() {
                     )
                 }
             }
+        }
 
-            Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-            // Drone Telemetry Placeholder Bar (Latitude, Longitude, Altitude)
+        // Drone Telemetry Placeholder Bar (Latitude, Longitude, Altitude)
+        if (compactSidebar) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                TelemetryPlaceholderBox(label = "Lat", modifier = Modifier.fillMaxWidth())
+                TelemetryPlaceholderBox(label = "Lon", modifier = Modifier.fillMaxWidth())
+                TelemetryPlaceholderBox(label = "Alt", modifier = Modifier.fillMaxWidth())
+            }
+        } else {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -478,25 +794,6 @@ fun DashboardScreen() {
                 TelemetryPlaceholderBox(label = "Alt", modifier = Modifier.weight(1f))
             }
         }
-    }
-
-    if (showConfigDialog) {
-        TunnelConfigDialog(
-            initialWorkerUrl = workerPointerUrl,
-            initialSecret = apiSecret,
-            onDismiss = { showConfigDialog = false },
-            onSave = { newUrl, newSecret ->
-                val cleanedUrl = newUrl.trim().trimEnd('/')
-                val cleanedSecret = newSecret.trim()
-                workerPointerUrl = cleanedUrl
-                apiSecret = cleanedSecret
-                prefs.edit()
-                    .putString("worker_pointer_url", cleanedUrl)
-                    .putString("api_secret", cleanedSecret)
-                    .apply()
-                showConfigDialog = false
-            }
-        )
     }
 }
 
@@ -508,7 +805,7 @@ fun ZoomableFrameImage(imageB64: String, contentDescription: String) {
     var offsetY by remember(frameKey) { mutableFloatStateOf(0f) }
 
     val imageBytes = remember(frameKey) {
-        Base64.decode(imageB64, Base64.DEFAULT)
+        runCatching { Base64.decode(imageB64, Base64.DEFAULT) }.getOrNull()
     }
 
     val context = LocalContext.current
