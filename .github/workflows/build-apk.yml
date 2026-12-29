@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -33,3 +36,18 @@ jobs:
           name: disaster-management-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Publish APK to Latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk REACH-debug.apk
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest REACH-debug.apk --clobber
+            gh release edit latest --notes "Latest REACH Android APK built from commit ${{ github.sha }}."
+          else
+            gh release create latest REACH-debug.apk \
+              --target "${{ github.ref_name }}" \
+              --title "REACH Android APK (Latest)" \
+              --notes "Latest REACH Android APK built from commit ${{ github.sha }}."
+          fi

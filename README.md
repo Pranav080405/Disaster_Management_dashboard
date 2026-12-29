@@ -76,8 +76,8 @@ Disaster_Management_dashboard/
 3. Copy the token for `CF_API_TOKEN`.
 
 ### 3. Install the Android APK
-1. Open the **Actions** tab in this GitHub repository and download **`disaster-management-apk`** from the latest **Build Android APK** run.
-2. Unzip and install `app-debug.apk` on your Android phone.
+1. Download **`REACH-debug.apk`** directly from [**Releases (Latest)**](https://github.com/Pranav080405/Disaster_Management_dashboard/releases/latest/download/REACH-debug.apk) (or from the **Actions → Build Android APK** `disaster-management-apk` artifact if signed into GitHub).
+2. Install the APK on your Android phone.
 3. Open **REACH**, tap **Config**, and enter:
    * **Worker Pointer URL:** Your permanent `*.workers.dev` URL
    * **API Secret:** The same `API_SECRET` string you set in Colab
