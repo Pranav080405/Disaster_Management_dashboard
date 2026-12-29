@@ -244,7 +244,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     if (pointer.tunnelUrl.isEmpty()) {
                         liveState = liveState.copy(
                             status = pointer.status,
-                            error = "Edge server is ${pointer.status}. Waiting for Colab tunnel..."
+                            error = "offline"
                         )
                         delay(2500)
                         continue
@@ -314,7 +314,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
                     is EdgeFetchResult.TunnelError -> {
                         activeTunnelUrl = ""
-                        liveState = liveState.copy(error = result.message)
+                        liveState = liveState.copy(
+                            status = "offline",
+                            error = "offline"
+                        )
                         delay(2000)
                         continue
                     }
@@ -503,7 +506,7 @@ private fun DashboardHeader(
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.evade_logo),
-                    contentDescription = "REACH Logo",
+                    contentDescription = "HOVER Logo",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .size(if (compact) 28.dp else 38.dp)
@@ -512,7 +515,7 @@ private fun DashboardHeader(
                 Spacer(modifier = Modifier.width(if (compact) 8.dp else 10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "REACH",
+                        text = "HOVER",
                         color = TextPrimary,
                         fontSize = if (compact) 15.sp else 17.sp,
                         fontWeight = FontWeight.Bold,
@@ -521,7 +524,7 @@ private fun DashboardHeader(
                     )
                     if (!compact) {
                         Text(
-                            text = "Real-time Edge Analytics for Crisis Help",
+                            text = "Help Operations via Video Edge Real-time analytics",
                             color = Color(0xFF7DD3FC),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
@@ -551,7 +554,7 @@ private fun DashboardHeader(
         if (compact) {
             Spacer(modifier = Modifier.height(3.dp))
             Text(
-                text = "Real-time Edge Analytics for Crisis Help",
+                text = "Help Operations via Video Edge Real-time analytics",
                 color = Color(0xFF7DD3FC),
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Medium,
@@ -599,7 +602,7 @@ private fun ViewerPanel(
             )
         } else {
             Text(
-                text = errorText ?: "Waiting for frames from Colab...",
+                text = errorText ?: "offline",
                 color = TextMuted,
                 fontSize = 14.sp,
                 modifier = Modifier.padding(24.dp)

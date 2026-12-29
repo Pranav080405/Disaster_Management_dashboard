@@ -1,5 +1,5 @@
-# REACH
-**Real-time Edge Analytics for Crisis Help**
+# HOVER
+**Help Operations via Video Edge Real-time analytics**
 
 A modular real-time aerial object-detection system for disaster response with **zero cloud frame storage**. Sensitive annotated frames stay strictly in Colab's local memory (`deque(maxlen=60)`) and Google Drive, resized to `640×640` and streamed directly to the frozen Android app over an authenticated **ngrok HTTPS tunnel**. Datasets (video or RGB images) and YOLO models are switched purely in Colab without modifying the Android APK. **Cloudflare Workers KV** is used solely for tunnel URL discovery.
 
@@ -75,9 +75,9 @@ Disaster_Management_dashboard/
 3. Copy the token for `CF_API_TOKEN`.
 
 ### 3. Install the Android APK
-1. Download **`REACH-debug.apk`** directly from [**Releases (Latest)**](https://github.com/Pranav080405/Disaster_Management_dashboard/releases/latest/download/REACH-debug.apk) (or from the **Actions → Build Android APK** `disaster-management-apk` artifact if signed into GitHub).
+1. Download **`HOVER-debug.apk`** directly from [**Releases (Latest)**](https://github.com/Pranav080405/Disaster_Management_dashboard/releases/latest/download/HOVER-debug.apk) (or from the **Actions → Build Android APK** `disaster-management-apk` artifact if signed into GitHub).
 2. Install the APK on your Android phone.
-3. Open **REACH**, tap **Config**, and enter:
+3. Open **HOVER**, tap **Config**, and enter:
    * **Worker Pointer URL:** Your permanent `*.workers.dev` URL
    * **API Secret:** The same `API_SECRET` string you set in Colab
 

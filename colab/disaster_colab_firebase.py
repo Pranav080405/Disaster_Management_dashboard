@@ -133,8 +133,8 @@ run_state = {
 }
 
 api_app = FastAPI(
-    title="REACH",
-    description="Real-time Edge Analytics for Crisis Help",
+    title="HOVER",
+    description="Help Operations via Video Edge Real-time analytics",
 )
 
 
