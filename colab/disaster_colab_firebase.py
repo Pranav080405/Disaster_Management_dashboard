@@ -191,11 +191,6 @@ def start_api_server():
 # --- 5. ngrok Tunnel & Cloudflare Workers KV Discovery ---
 def _stop_previous_tunnel():
     try:
-        for t in ngrok.get_tunnels():
-            ngrok.disconnect(t.public_url)
-    except Exception:
-        pass
-    try:
         ngrok.kill()
     except Exception:
         pass
@@ -209,8 +204,10 @@ def start_ngrok_tunnel() -> str:
             "https://dashboard.ngrok.com/get-started/your-authtoken"
         )
 
+    token = NGROK_AUTHTOKEN.strip()
+    conf.get_default().auth_token = token
+    ngrok.set_auth_token(token)
     _stop_previous_tunnel()
-    conf.get_default().auth_token = NGROK_AUTHTOKEN.strip()
 
     kwargs = {"addr": PORT, "proto": "http"}
     if NGROK_DOMAIN.strip():
@@ -229,9 +226,13 @@ def start_ngrok_tunnel() -> str:
                 headers={"ngrok-skip-browser-warning": "true"},
                 timeout=8,
             )
-            print(f"[tunnel] health check -> HTTP {resp.status_code} ({url})", flush=True)
             if resp.status_code in (200, 401):
+                print(
+                    f"[tunnel] health check OK (FastAPI reachable, HTTP {resp.status_code}) -> {url}",
+                    flush=True,
+                )
                 break
+            print(f"[tunnel] health check -> HTTP {resp.status_code} ({url})", flush=True)
         except Exception as exc:
             print(f"[tunnel] health check attempt {attempt}/5 failed: {exc}", flush=True)
         time.sleep(1.5)

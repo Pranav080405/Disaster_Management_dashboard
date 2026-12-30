@@ -456,11 +456,8 @@ def start_api_server(port: int = PORT) -> _BackgroundUvicornServer:
 
 
 def _stop_previous_tunnel() -> None:
-    try:
-        for t in ngrok.get_tunnels():
-            ngrok.disconnect(t.public_url)
-    except Exception:
-        pass
+    # Avoid ngrok.get_tunnels() here: if no agent is running, pyngrok spawns an
+    # unauthenticated ngrok process just to query it, triggering ERR_NGROK_4018.
     try:
         ngrok.kill()
     except Exception:
@@ -474,8 +471,10 @@ def start_ngrok_tunnel(run_dir: Optional[Path], port: int = PORT) -> str:
             "NGROK_AUTHTOKEN is not set. Export NGROK_AUTHTOKEN or set it in pi/hover_pi.py."
         )
 
+    token = NGROK_AUTHTOKEN.strip()
+    conf.get_default().auth_token = token
+    ngrok.set_auth_token(token)
     _stop_previous_tunnel()
-    conf.get_default().auth_token = NGROK_AUTHTOKEN.strip()
 
     kwargs: Dict[str, Any] = {"addr": port, "proto": "http"}
     if NGROK_DOMAIN.strip():
@@ -493,9 +492,13 @@ def start_ngrok_tunnel(run_dir: Optional[Path], port: int = PORT) -> str:
                 headers={"ngrok-skip-browser-warning": "true"},
                 timeout=8,
             )
-            print(f"[tunnel] health check -> HTTP {resp.status_code} ({url})", flush=True)
             if resp.status_code in (200, 401):
+                print(
+                    f"[tunnel] health check OK (FastAPI reachable, HTTP {resp.status_code}) -> {url}",
+                    flush=True,
+                )
                 break
+            print(f"[tunnel] health check -> HTTP {resp.status_code} ({url})", flush=True)
         except Exception as exc:
             print(f"[tunnel] health check attempt {attempt}/5 failed: {exc}", flush=True)
         time.sleep(1.5)
